@@ -722,8 +722,8 @@ def test_export_excel_extensionless_path_uses_stata_xlsx_default(tmp_path):
     with patch("server._run_stata_command", side_effect=_write) as mock_run:
         result = stata_export_excel(str(target), replace=True)
     assert not getattr(result, "is_error", False)
-    assert f'using "{actual}"' in mock_run.call_args[0][0]
-    assert str(actual) in _result_text(result)
+    assert f'using "{_normalize_path(str(actual))}"' in mock_run.call_args[0][0]
+    assert _normalize_path(str(actual)) in _result_text(result)
 
 
 def test_export_excel_rejects_varlist_path_injection(tmp_path):
@@ -855,7 +855,7 @@ def test_run_do_file_falls_back_on_non_utf8_file(tmp_path):
     with patch("server._run_stata_command") as mock_run:
         stata_run_do_file(str(target))
 
-    assert mock_run.call_args[0][0] == f'do "{str(target)}"'
+    assert mock_run.call_args[0][0] == f'do "{_normalize_path(str(target))}"'
     assert mock_run.call_args.kwargs["require_file"] == str(target)
 
 
@@ -1318,7 +1318,7 @@ def test_graph_export_success_message_reports_file_size(tmp_path):
         result = stata_graph("scatter price weight", export=str(target), replace=True)
     text = _result_text(result)
     assert not getattr(result, "is_error", False)
-    assert str(target) in text
+    assert _normalize_path(str(target)) in text
     assert "B)" in text, "导出确认要带体积，0 字节的失败才看得出来"
 
 
@@ -1353,7 +1353,7 @@ def test_export_excel_without_varlist_exports_all_columns(tmp_path):
     with patch("server._run_stata_command", side_effect=_writes(target)) as mock_run:
         stata_export_excel(str(target), replace=True)
     cmd = mock_run.call_args[0][0]
-    assert cmd.startswith(f'export excel using "{target}"')
+    assert cmd.startswith(f'export excel using "{_normalize_path(str(target))}"')
     assert "firstrow(variables)" in cmd
     assert 'sheet("Sheet1")' in cmd
 
@@ -1364,7 +1364,7 @@ def test_export_excel_success_message_reports_size_and_path(tmp_path):
         result = stata_export_excel(str(target), replace=True)
     text = _result_text(result)
     assert not getattr(result, "is_error", False)
-    assert f"-> {target}" in text
+    assert f"-> {_normalize_path(str(target))}" in text
 
 
 def test_export_excel_passes_through_upstream_error(tmp_path):
@@ -1391,7 +1391,7 @@ def test_export_results_builds_esttab_command(tmp_path):
     ):
         stata_export_excel(str(target), results=True, replace=True)
     cmd = mock_run.call_args[0][0]
-    assert cmd.startswith(f'esttab using "{target}", csv replace')
+    assert cmd.startswith(f'esttab using "{_normalize_path(str(target))}", csv replace')
     assert "plain nogaps nomtitles nonumber" in cmd
 
 
@@ -1414,7 +1414,7 @@ def test_export_results_rewrites_non_csv_extension(tmp_path):
         patch("server._run_stata_command", side_effect=_writes(csv_target)) as mock_run,
     ):
         result = stata_export_excel(str(tmp_path / "res.txt"), results=True, replace=True)
-    assert f'esttab using "{csv_target}"' in mock_run.call_args[0][0]
+    assert f'esttab using "{_normalize_path(str(csv_target))}"' in mock_run.call_args[0][0]
     assert "已导出为 CSV" in _result_text(result)
 
 
@@ -1428,7 +1428,7 @@ def test_export_results_never_leaks_varlist_into_esttab(tmp_path):
         stata_export_excel(str(target), varlist="mpg price", results=True, replace=True)
     cmd = mock_run.call_args[0][0]
     assert "mpg" not in cmd
-    assert cmd.startswith(f'esttab using "{target}"')
+    assert cmd.startswith(f'esttab using "{_normalize_path(str(target))}"')
 
 
 # ============================================================================
@@ -1764,8 +1764,8 @@ def test_export_delimited_extensionless_path_uses_csv_default(tmp_path):
     with patch("server._run_stata_command", side_effect=_write) as mock_run:
         result = stata_export_delimited(str(target), replace=True)
     assert not getattr(result, "is_error", False)
-    assert f'using "{actual}"' in mock_run.call_args[0][0]
-    assert str(actual) in _result_text(result)
+    assert f'using "{_normalize_path(str(actual))}"' in mock_run.call_args[0][0]
+    assert _normalize_path(str(actual)) in _result_text(result)
 
 
 def test_export_excel_rejects_sheet_mode_combined_with_file_replace():
@@ -2214,7 +2214,7 @@ def test_import_explicit_format_resolves_default_extension(tmp_path):
     with patch("server._run_stata_command", return_value="ok") as mock_run:
         stata_import(filepath=str(base), format="delimited")
     cmd = mock_run.call_args[0][0]
-    assert f'using "{actual}"' in cmd
+    assert f'using "{_normalize_path(str(actual))}"' in cmd
     assert mock_run.call_args.kwargs["require_file"] == str(actual)
 
 
@@ -2227,7 +2227,7 @@ def test_import_explicit_delimited_resolves_dat_extension(tmp_path):
     with patch("server._run_stata_command", return_value="ok") as mock_run:
         stata_import(filepath=str(base), format="delimited")
     cmd = mock_run.call_args[0][0]
-    assert f'using "{actual}"' in cmd
+    assert f'using "{_normalize_path(str(actual))}"' in cmd
     assert mock_run.call_args.kwargs["require_file"] == str(actual)
 
 
@@ -3004,7 +3004,7 @@ def test_etable_export_builds_export_option(tmp_path):
     with patch("server._run_stata_command", return_value="ok") as mock_run:
         stata_etable(estimates="m1", export=str(target), replace=True)
     cmd = mock_run.call_args[0][0]
-    assert f'export("{target}", replace)' in cmd
+    assert f'export("{_normalize_path(str(target))}", replace)' in cmd
 
 
 def test_etable_export_omits_replace_by_default(tmp_path):
@@ -3013,7 +3013,7 @@ def test_etable_export_omits_replace_by_default(tmp_path):
     target = tmp_path / "table.docx"
     with patch("server._run_stata_command", return_value="ok") as mock_run:
         stata_etable(export=str(target))
-    assert f'export("{target}")' in mock_run.call_args[0][0]
+    assert f'export("{_normalize_path(str(target))}")' in mock_run.call_args[0][0]
 
 
 @pytest.mark.parametrize("ext", [".csv", ".rtf", ".png"])

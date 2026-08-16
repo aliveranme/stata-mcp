@@ -25,6 +25,13 @@ MIN_PYTHON_VERSION = (3, 10)
 # =============================================================================
 
 
+if sys.platform == "win32":
+    try:
+        os.system("")  # 激活 Windows 终端 VT100 ANSI 颜色转义序列支持
+    except Exception:
+        pass
+
+
 def green(s):
     return f"\033[92m{s}\033[0m"
 
@@ -57,28 +64,45 @@ if sys.platform == "win32":
         "C:/Program Files/StataNow/StataNow19",
         "C:/Program Files/StataNow/StataNow19.5",
         "C:/Program Files/StataNow/StataNow18",
+        "D:/Program Files/StataNow/StataNow19",
+        "D:/Program Files/StataNow19",
+        "D:/Program Files/StataNow",
         "D:/StataNow19.5",
         "D:/StataNow19",
         "D:/StataNow",
+        "E:/Program Files/StataNow19",
         "E:/StataNow19.5",
         "E:/StataNow19",
         "E:/StataNow",
-        # Stata 18 / 17
+        # Stata 19 / 18 / 17
+        "C:/Program Files/Stata19",
         "C:/Program Files/Stata18",
         "C:/Program Files/Stata17",
+        "C:/Program Files (x86)/Stata19",
         "C:/Program Files (x86)/Stata18",
         "C:/Program Files (x86)/Stata17",
+        "D:/Program Files/Stata19",
+        "D:/Program Files/Stata18",
+        "D:/Stata19",
         "D:/Stata18",
         "D:/Stata17",
+        "E:/Program Files/Stata19",
+        "E:/Stata19",
         "E:/Stata18",
         "E:/Stata17",
         # 显式 edition 子目录（某些安装方式）
+        "C:/Program Files/StataMP19",
+        "C:/Program Files/StataSE19",
+        "C:/Program Files/StataBE19",
         "C:/Program Files/StataMP18",
         "C:/Program Files/StataSE18",
         "C:/Program Files/StataBE18",
         "C:/Program Files/StataMP17",
         "C:/Program Files/StataSE17",
         "C:/Program Files/StataBE17",
+        "D:/StataMP19",
+        "D:/StataSE19",
+        "D:/StataBE19",
         "D:/StataMP18",
         "D:/StataSE18",
         "D:/StataBE18",

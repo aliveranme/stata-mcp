@@ -33,7 +33,7 @@ jobs:
           node-version: 20
           registry-url: https://registry.npmjs.org
 
-      - name: 同步 python 服务器到 npm 包（排除 __pycache__ 与日志）
+      - name: 同步 python 服务器到 npm 包与 mcpb（排除 __pycache__ 与日志）
         working-directory: npm-package
         run: |
           rm -rf python
@@ -44,19 +44,26 @@ jobs:
           # 必须在源头排除 __pycache__/logs，否则打进公开包。
           find python -type d -name __pycache__ -prune -exec rm -rf {} +
           rm -rf python/logs
+          # 同步到 mcpb/server
+          cp ../mcp-stata-server/server.py ../mcp-stata-server/stata_helpers.py ../mcpb/server/
+          rm -rf ../mcpb/server/tool_modules
+          cp -r ../mcp-stata-server/tool_modules ../mcpb/server/
+          find ../mcpb/server -type d -name __pycache__ -prune -exec rm -rf {} +
+          rm -rf ../mcpb/server/logs
 
-      - name: 同步 tag 版本到 package.json / server.json / server.py / mcpb（tag 即版本源）
-        # v1.2.3 → 1.2.3，写入五处版本：npm package.json、server.json 顶层、server.json 包内、
-        # 两个 server.py 的 FastMCP(version=...) 行、mcpb/manifest.json。serverInfo.version
+      - name: 同步 tag 版本到 package.json / server.json / server.py / pyproject.toml / mcpb（tag 即版本源）
+        # v1.2.3 → 1.2.3，写入全部版本源：npm package.json、server.json 顶层、server.json 包内、
+        # 三处 server.py 的 FastMCP(version=...) 行、pyproject.toml、mcpb/manifest.json。serverInfo.version
         # 必须反映包版本，否则 MCP 客户端读到的是 fastmcp 框架版本（规范要求 serverInfo 语义正确）。
         # 用剥离 v 前缀的版本作 node argv（shell V="${GITHUB_REF_NAME#v}"）——raw ref_name
         # 形如 "v1.2.3"，不是合法 semver，直接写进 package.json 会让 npm publish 失败。
-        # 保证「git tag == npm 包版本 == registry 版本 == serverInfo.version == mcpb 版本」一致。
+        # 保证「git tag == npm 包版本 == registry 版本 == serverInfo.version == pyproject.toml == mcpb 版本」一致。
         run: |
           V="${GITHUB_REF_NAME#v}"
           node -e "const V=process.argv[1]; const p=require('./npm-package/package.json'); p.version=V; require('fs').writeFileSync('./npm-package/package.json', JSON.stringify(p,null,2)+'\n')" "$V"
           node -e "const V=process.argv[1]; const s=require('./server.json'); s.version=V; s.packages[0].version=V; require('fs').writeFileSync('./server.json', JSON.stringify(s,null,2)+'\n')" "$V"
-          node -e "const V=process.argv[1]; const fs=require('fs'); for (const f of ['mcp-stata-server/server.py','npm-package/python/server.py']) { let t=fs.readFileSync(f,'utf8'); t=t.replace(/version=\"[^\"]*\"/, 'version=\"'+V+'\"'); fs.writeFileSync(f,t) }" "$V"
+          node -e "const V=process.argv[1]; const fs=require('fs'); for (const f of ['mcp-stata-server/server.py','npm-package/python/server.py','mcpb/server/server.py']) { let t=fs.readFileSync(f,'utf8'); t=t.replace(/version=\"[^\"]*\"/, 'version=\"'+V+'\"'); fs.writeFileSync(f,t) }" "$V"
+          node -e "const V=process.argv[1]; const fs=require('fs'); let t=fs.readFileSync('mcp-stata-server/pyproject.toml','utf8'); t=t.replace(/version\s*=\s*\"[^\"]*\"/, 'version = \"'+V+'\"'); fs.writeFileSync('mcp-stata-server/pyproject.toml',t)" "$V"
           node -e "const V=process.argv[1]; const fs=require('fs'); const m=JSON.parse(fs.readFileSync('mcpb/manifest.json','utf8')); m.version=V; fs.writeFileSync('mcpb/manifest.json', JSON.stringify(m,null,2)+'\n')" "$V"
           echo "=== 发布版本: $V ==="
 

@@ -7,6 +7,7 @@
 from unittest.mock import patch
 
 import pytest
+from conftest import abs_path
 
 import server
 from server import _audit_block_paths, _init_allowed_roots, stata_run
@@ -136,9 +137,12 @@ def test_roots_cache_invalidation(monkeypatch):
     """切换 env 后缓存要失效。"""
     server._ALLOWED_ROOTS_CACHE = None
     assert _init_allowed_roots() == ()
-    monkeypatch.setenv("STATA_ALLOWED_ROOTS", "/allowed")
+    target_root = abs_path("allowed")
+    monkeypatch.setenv("STATA_ALLOWED_ROOTS", target_root)
     server._ALLOWED_ROOTS_CACHE = None
-    assert "/allowed/" in _init_allowed_roots()
+    roots = _init_allowed_roots()
+    assert len(roots) == 1
+    assert roots[0].endswith("/allowed/")
 
 
 # --- 经 stata_run 集成（mock 执行）---

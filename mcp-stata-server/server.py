@@ -36,9 +36,12 @@ from urllib.parse import unquote
 # =============================================================================
 # 校验、危险前缀护栏、路径字符串、命令块解析、分页与图形格式等**纯辅助函数**
 # 及常量已抽取到 stata_helpers.py（该模块只依赖 os/re/mimetypes/urllib，不触碰
-# 服务器状态）。此处以同名属性重导出，保持 patch("server.<name>") 与
-# from server import <name> 的测试面不变 —— 被搬走的名称从这里解析，行为不变。
-from stata_helpers import (  # noqa: F401
+# 确保本模块所在目录在 sys.path 中（当通过 fastmcp run、独立脚本或从外部路径执行时）
+_SERVER_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SERVER_DIR not in sys.path:
+    sys.path.insert(0, _SERVER_DIR)
+
+from stata_helpers import (  # noqa: E402, F401
     _BARE_PREFIX_COMMANDS,
     _CELL_REFERENCE_RE,
     _COLON_DANGEROUS_HEADS,

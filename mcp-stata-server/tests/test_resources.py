@@ -4,6 +4,8 @@
 """
 
 import base64
+import os
+import time
 from unittest.mock import patch
 
 import pytest
@@ -136,7 +138,7 @@ def test_read_registered_file_respects_size_cap(tmp_path, monkeypatch):
 
 def test_read_registered_file_returns_bytes(tmp_path):
     p = tmp_path / "ok.csv"
-    p.write_text("a,b\n1,2\n")
+    p.write_bytes(b"a,b\n1,2\n")
     _register_resource(str(p), "test")
     data, _, err = _read_registered_file(str(p))
     assert err is None
@@ -150,7 +152,7 @@ def test_read_registered_file_returns_bytes(tmp_path):
 
 def test_read_file_info_and_read(tmp_path):
     p = tmp_path / "data.csv"
-    p.write_text("x\n1\n")
+    p.write_bytes(b"x\n1\n")
     _register_resource(str(p), "stata_export_delimited")
     info = _text(stata_read_file(str(p)))
     assert "资源 URI" in info and "data.csv" in info
@@ -243,6 +245,8 @@ def test_stata_run_save_output_error_still_registers(tmp_path):
         # 模拟真实 _run_stata_command：截断 + 写入错误输出
         with open(full_output_path, "wb") as f:
             f.write("[返回码: 1] boom\n".encode())
+        now = time.time() + 1
+        os.utime(full_output_path, (now, now))
         return server._make_error_result("[返回码: 1] boom")
 
     with patch("server._run_stata_command", side_effect=fake_run):
