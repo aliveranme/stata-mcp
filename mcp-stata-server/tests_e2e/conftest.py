@@ -23,12 +23,44 @@ def pytest_configure(config):
 # --- 定位 Stata --------------------------------------------------------------
 
 _HOME_CANDIDATES = [
+    # macOS
     "/Applications/StataNow",
     "/Applications/Stata",
+    "/Applications/Stata19",
+    "/Applications/Stata18",
     "/Volumes/*/Applications/StataNow",
     "/Volumes/*/Applications/Stata",
+    # Windows — C:
     "C:/Program Files/StataNow/StataNow19",
+    "C:/Program Files/StataNow/StataNow19.5",
+    "C:/Program Files/StataNow19",
+    "C:/Program Files/StataNow19.5",
+    "C:/Program Files/StataNow",
     "C:/Program Files/Stata19",
+    "C:/Program Files/Stata18",
+    "C:/Program Files/StataMP19",
+    "C:/Program Files/StataSE19",
+    "C:/Program Files (x86)/StataNow19",
+    "C:/Program Files (x86)/Stata19",
+    # Windows — D:/E:
+    "D:/Program Files/StataNow/StataNow19",
+    "D:/Program Files/StataNow19",
+    "D:/Program Files/StataNow",
+    "D:/Program Files/Stata19",
+    "D:/StataNow19.5",
+    "D:/StataNow19",
+    "D:/StataNow",
+    "D:/Stata19",
+    "D:/StataMP19",
+    "D:/StataSE19",
+    "E:/Program Files/StataNow19",
+    "E:/StataNow19",
+    "E:/Stata19",
+    # Linux
+    "/usr/local/stata",
+    "/usr/local/stata19",
+    "/opt/stata",
+    "/opt/stata19",
 ]
 
 

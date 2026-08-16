@@ -1,6 +1,6 @@
 [project]
 name = "stata-mcp-server"
-version = "1.0.8"
+version = "1.0.10"
 description = "MCP server that drives Stata via the pystata DLL bridge"
 readme = { text = "Stata MCP Server — drives Stata via pystata. See https://github.com/aliveranme/stata-mcp for full README.", content-type = "text/markdown" }
 requires-python = ">=3.10"
