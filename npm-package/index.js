@@ -11,12 +11,19 @@ const path = require('node:path');
 
 const serverPy = path.join(__dirname, 'python', 'server.py');
 
+// 禁用 FastMCP 启动时联网检查更新
+process.env.FASTMCP_CHECK_FOR_UPDATES = process.env.FASTMCP_CHECK_FOR_UPDATES || 'off';
+
 function findCommand(candidates) {
   for (const c of candidates) {
     const r = spawnSync(process.platform === 'win32' ? 'where' : 'which', [c], {
-      stdio: 'ignore',
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
     });
-    if (r.status === 0) return c;
+    if (r.status === 0 && r.stdout) {
+      const firstLine = r.stdout.trim().split(/\r?\n/)[0].trim();
+      if (firstLine) return firstLine;
+    }
   }
   return null;
 }

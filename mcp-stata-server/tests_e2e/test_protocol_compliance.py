@@ -9,8 +9,10 @@ JSON-RPC 错误处理、resources 模板、prompts、协议版本协商。
 
 import json
 import os
-import select
+import queue
 import subprocess
+import sys
+import threading
 import time
 
 import pytest
@@ -30,15 +32,7 @@ class McpClient:
         env = dict(
             os.environ,
             STATA_HOME=os.environ["STATA_HOME"],
-            PYTHON=os.environ.get(
-                "PYTHON",
-                os.path.join(
-                    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                    ".venv",
-                    "bin",
-                    "python",
-                ),
-            ),
+            PYTHON=os.environ.get("PYTHON", sys.executable),
         )
         idx = os.path.join(
             os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
@@ -52,9 +46,18 @@ class McpClient:
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             text=True,
+            bufsize=1,
             env=env,
         )
-        time.sleep(10)  # 等 Stata 初始化 + FastMCP banner
+        self._queue = queue.Queue()
+        self._reader_thread = threading.Thread(target=self._reader, daemon=True)
+        self._reader_thread.start()
+        time.sleep(3)  # 等 Stata 初始化 + FastMCP 就绪
+
+    def _reader(self):
+        for line in iter(self.proc.stdout.readline, ""):
+            if line:
+                self._queue.put(line)
 
     def send(self, msg):
         self.proc.stdin.write(json.dumps(msg) + "\n")
@@ -63,19 +66,25 @@ class McpClient:
     def recv(self, timeout=8):
         deadline = time.time() + timeout
         while time.time() < deadline:
-            r, _, _ = select.select([self.proc.stdout], [], [], 0.4)
-            if r:
-                line = self.proc.stdout.readline()
+            remaining = max(0.1, deadline - time.time())
+            try:
+                line = self._queue.get(timeout=min(0.4, remaining))
                 if line:
                     try:
                         return json.loads(line)
                     except ValueError:
                         continue
+            except queue.Empty:
+                if self.proc.poll() is not None:
+                    break
         return None
 
     def close(self):
-        self.proc.terminate()
-        self.proc.wait(timeout=5)
+        try:
+            self.proc.terminate()
+            self.proc.wait(timeout=5)
+        except Exception:
+            pass
 
 
 @pytest.fixture(scope="module")

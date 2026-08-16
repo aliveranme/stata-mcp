@@ -39,7 +39,9 @@ def test_export_delimited_registers_and_reads_back(stata, outdir):
     assert "auto.csv" in listing, listing
 
     info = _ok(stata.stata_read_file(p))
-    assert "stata-file:///" in info and "text/csv" in info, info
+    assert "stata-file:///" in info and (
+        "text/csv" in info or "application/vnd.ms-excel" in info
+    ), info
 
     b64 = _ok(stata.stata_read_file(p, action="read"))
     csv_text = base64.b64decode(b64).decode("utf-8")
@@ -99,8 +101,8 @@ def test_read_file_rejects_unregistered(stata, outdir):
 
 def test_register_file_then_read(stata, outdir):
     p = str(outdir / "manual.txt")
-    with open(p, "w") as f:
-        f.write("hello resource\n")
+    with open(p, "wb") as f:
+        f.write(b"hello resource\n")
     _ok(stata.stata_register_file(p))
     b64 = _ok(stata.stata_read_file(p, action="read"))
     assert base64.b64decode(b64).decode() == "hello resource\n"
@@ -239,6 +241,7 @@ def test_postestimation_tools(stata):
 
 
 def test_read_log_path_and_tail(stata):
+    stata.logger.warning("e2e test log entry")
     p = _ok(stata.stata_read_log(action="path"))
     assert "stata-mcp.log" in p, p
     tail = _ok(stata.stata_read_log(action="tail", lines=50))

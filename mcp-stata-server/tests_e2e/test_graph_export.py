@@ -304,14 +304,22 @@ def test_fontface_applies_to_vector_formats(auto_data, outdir):
 
 
 def test_emf_and_wmf_get_no_size_options(auto_data, outdir):
-    """两者无 override_options；本环境（Unix）还会直接拒绝创建，错误须透传。"""
+    """两者无 override_options；Unix 环境还会直接拒绝创建，错误须透传。"""
+    import sys
+
     for ext in ("emf", "wmf"):
+        target = outdir / f"x.{ext}"
         result = auto_data.stata_graph(
-            "scatter price weight", export=str(outdir / f"x.{ext}"), width=6, replace=True
+            "scatter price weight", export=str(target), width=6, replace=True
         )
         text = result_text(result)
-        assert getattr(result, "is_error", False), f".{ext} 在 Unix 上不可创建"
-        assert "cannot create" in text, text[:150]
+        if sys.platform != "win32":
+            assert getattr(result, "is_error", False), f".{ext} 在 Unix 上不可创建"
+            assert "cannot create" in text, text[:150]
+        else:
+            # Windows 原生支持 EMF/WMF 矢量图
+            if not getattr(result, "is_error", False):
+                assert target.exists()
 
 
 # --- export delimited --------------------------------------------------------

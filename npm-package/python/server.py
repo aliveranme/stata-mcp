@@ -244,9 +244,17 @@ except Exception as e:
 # MCP Server
 # =============================================================================
 
+import fastmcp  # noqa: E402
 from fastmcp import FastMCP  # noqa: E402
 from fastmcp.tools.base import ToolResult  # noqa: E402
 from mcp.types import ToolAnnotations  # noqa: E402
+
+# 禁用 FastMCP 启动时联网检查更新：加速 stdio 启动并避免在 SOCKS/HTTP 代理环境下抛 socksio 缺失异常
+os.environ.setdefault("FASTMCP_CHECK_FOR_UPDATES", "off")
+try:
+    fastmcp.settings.check_for_updates = "off"
+except Exception:
+    pass
 
 mcp = FastMCP(
     name="StataNow 19",
