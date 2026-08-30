@@ -1,6 +1,7 @@
 name: Publish npm + MCP Registry
 
 # 打 v* tag 时触发，一条命令完成全部发布：
+#   0. 发布前质量门禁（lint-and-test job：ruff + 全量单元测试，红灯即中止）
 #   1. 同步 python 服务器到 npm 包
 #   2. 从 tag 解析版本 → 写入 package.json 与 server.json（tag 即版本源）
 #   3. npm publish 到 npmjs.org（secrets.NPM_TOKEN，需 granular token + bypass 2fa）
@@ -18,7 +19,40 @@ permissions:
   packages: write   # GitHub Packages npm 发布（缺此权限 → npm publish 403 → 包从未发布）
 
 jobs:
+  # 发布前质量门禁：lint + 全量单元测试（Mock pystata，无需真实 Stata）。
+  # 发布产物即主源 mcp-stata-server/，若该提交 lint/测试是红的，发布出去的就是坏包 ——
+  # 此 job 失败则整个发布中止，杜绝「master 红 → 打 tag → 坏版本上 npmjs/registry」。
+  # 内容与 lint.yml 的 lint job 保持逐条一致，外加 pytest tests/。
+  lint-and-test:
+    name: 发布前质量门禁（lint + 单元测试）
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: 安装依赖（与 lint.yml 一致，另加 pytest）
+        working-directory: mcp-stata-server
+        run: |
+          python -m pip install --upgrade pip
+          pip install "fastmcp>=3.2.0" "pytest>=8.0" "ruff==0.16.0"
+
+      - name: ruff check + format --check（对齐 lint.yml）
+        working-directory: mcp-stata-server
+        run: |
+          ruff check server.py stata_helpers.py tool_modules/ tests/ tests_e2e/
+          ruff check --config pyproject.toml ../setup.py
+          ruff format --check server.py stata_helpers.py tool_modules/ tests/ tests_e2e/
+          ruff format --check --config pyproject.toml ../setup.py
+
+      - name: 全量单元测试（Mock pystata，无需真实 Stata）
+        working-directory: mcp-stata-server
+        run: pytest tests/ -q
+
   publish:
+    needs: lint-and-test
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

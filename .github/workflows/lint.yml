@@ -1,7 +1,7 @@
 name: CI
 
 # CI 流水线：
-#   1. lint 任务：ruff check + ruff format --check + compileall
+#   1. lint 任务：ruff check + ruff format --check + compileall + 分发拷贝一致性检查
 #   2. test 任务：跨操作系统（Ubuntu / Windows）与跨 Python 版本（3.10-3.13）跑全量单元测试（Mock pystata，无需真实 Stata）
 
 on:
@@ -40,6 +40,39 @@ jobs:
         run: |
           python -m compileall -q server.py stata_helpers.py tool_modules/
           python -m py_compile ../setup.py
+
+      - name: 分发拷贝一致性检查（npm-package/python、mcpb/server、plugin/skills/stata）
+        # npm-package/python/、mcpb/server/ 是主源 mcp-stata-server/ 的分发拷贝，
+        # plugin/skills/stata/ 是主源 .claude/skills/stata/ 的拷贝。它们随仓库提交，
+        # 仅在 publish.yml 打 tag 时被主源整体重拷。若发布间隔期只改主源（拷贝落后）
+        # 或只改拷贝（下次发布被悄悄覆盖丢改动），仓库内会出现静默漂移 ——
+        # 此步骤在每次 push/PR 上直接失败，把漂移拦在发布之前。
+        # 判定方向：主源是唯一事实源，拷贝与主源不一致即报错（error 注解在 PR 里可见）。
+        run: |
+          fail=0
+          for f in server.py stata_helpers.py; do
+            for d in npm-package/python mcpb/server; do
+              if ! diff -q "mcp-stata-server/$f" "$d/$f" >/dev/null 2>&1; then
+                echo "::error::$d/$f 与主源 mcp-stata-server/$f 不一致 —— 请以主源为准同步（发布时该拷贝会被主源覆盖）"
+                fail=1
+              fi
+            done
+          done
+          for d in npm-package/python mcpb/server; do
+            if ! diff -r -q -x '__pycache__' "mcp-stata-server/tool_modules" "$d/tool_modules" >/dev/null 2>&1; then
+              echo "::error::$d/tool_modules 与主源 mcp-stata-server/tool_modules/ 不一致 —— 请以主源为准同步"
+              fail=1
+            fi
+          done
+          if ! diff -r -q ".claude/skills/stata" "plugin/skills/stata" >/dev/null 2>&1; then
+            echo "::error::plugin/skills/stata 与主源 .claude/skills/stata 不一致 —— 请以主源为准同步"
+            fail=1
+          fi
+          if [ "$fail" -ne 0 ]; then
+            echo "分发拷贝与主源存在漂移，请以 mcp-stata-server/ 与 .claude/skills/stata/ 为唯一事实源同步后重试。"
+            exit 1
+          fi
+          echo "分发拷贝与主源一致 ✓"
 
   test:
     name: Test (${{ matrix.os }} / Py${{ matrix.python-version }})

@@ -565,10 +565,12 @@ server 选择「始终允许」）。
 
 ## 已知局限
 
-- **CI 实际不运行**：`.github/workflows/lint.yml` 与 `publish.yml` 是 GitHub Actions 格式，而本仓库的 `origin` 是自建 Gitea（`gitea.aliveranme.space`）。除非该 Gitea 启用 Actions 并注册了 runner，推送**不会触发任何检查**。这份 workflow 目前只是「若迁到 GitHub 即可用」的配置，**不能当作质量门禁**。
-  - `lint.yml` 描述的内容：单 job、python 3.12，跑 `ruff check`（含仓库根 `setup.py` 单独检查）+ `ruff format --check` + `compileall`/`py_compile` 语法检查（ruff 规则见 `pyproject.toml` 的 `[tool.ruff]`）。**不含 pytest** —— 功能/回归测试留在本地（`tests/` 单元 + `tests_e2e/` 需真实 Stata）。
+- **CI 在 GitHub（origin）上运行**：`.github/workflows/lint.yml` 与 `publish.yml` 由 GitHub Actions 触发 —— push/PR（master）跑 lint + 全量单测，打 v* tag 跑发布链（origin 已是 `github.com/aliveranme/stata-mcp`；早期文档中的自建 Gitea remote 已移除）。本地开发仍以下述手动命令为准，本地绿 == CI 绿。
+  - `lint.yml` 现状：lint job（ubuntu × py3.12，跑 `ruff check`（含仓库根 `setup.py` 单独检查）+ `ruff format --check` + `compileall`/`py_compile` 语法检查 + **分发拷贝一致性检查**）+ test job（ubuntu/windows/macos × py3.10-3.13 矩阵跑 `pytest tests/ -q`，Mock pystata，无需真实 Stata；E2E 需真 Stata，仍不在 CI）。ruff 规则见 `pyproject.toml` 的 `[tool.ruff]`。
+  - **分发拷贝一致性检查**：`npm-package/python/`、`mcpb/server/`（主源 `mcp-stata-server/`）与 `plugin/skills/stata/`（主源 `.claude/skills/stata/`）与主源不一致时 CI 直接红 —— 主源是唯一事实源，拷贝只在 publish.yml 打 tag 时被整体重拷；发布间隔期改了主源请顺手同步拷贝，否则 PR 检查会拦下。
+  - `publish.yml` 现状：打 v* tag 触发，先跑 `lint-and-test` 门禁 job（ruff + 全量单元测试，红灯即中止发布），再同步主源到 npm/mcpb 拷贝 → tag 写入全部版本源 → npm publish → GitHub Release → mcpb 打包 → MCP registry 发布。
   - 提交前请在本地手动执行（与 lint.yml 逐条对齐，本地绿 == CI 绿）：`cd mcp-stata-server && .venv/bin/python -m pytest tests/ -q && .venv/bin/python -m ruff check server.py stata_helpers.py tool_modules/ tests/ tests_e2e/ && .venv/bin/python -m ruff check --config pyproject.toml ../setup.py && .venv/bin/python -m ruff format --check server.py stata_helpers.py tool_modules/ tests/ tests_e2e/ && .venv/bin/python -m ruff format --check --config pyproject.toml ../setup.py && .venv/bin/python -m compileall -q server.py stata_helpers.py tool_modules/ && .venv/bin/python -m py_compile ../setup.py`
-  - 即便迁到 GitHub，也只覆盖 Linux；本项目主要面向 Windows（`STATA_HOME` 默认即 Windows 路径），Windows 与 macOS 都无覆盖。
+  - 测试矩阵已覆盖 ubuntu/windows/macos × py3.10-3.13（本项目主要面向 Windows，`STATA_HOME` 默认即 Windows 路径）；E2E（需真实 Stata）仍只在本地跑。
   - 测试用 `conftest.abs_path()` 构造平台原生绝对路径，不要硬编码 `C:/` —— POSIX 下 `os.path.isabs("C:/x")` 为假，路径会被当相对路径拼上 cwd。
 - **`stata_snapshot` 只覆盖内存数据集，不是全会话快照**：Stata 原生 `snapshot` 保存的是数据 + 值标签，估计结果、宏、program、frame 结构都不在其中；`restore` 后这些需要重跑。真「多会话隔离」需多个 Stata 实例（受许可证并发实例数约束），snapshot 是单会话内的轻量回退。
 - **后台任务不提供真正的并行**：Stata DLL 单线程，`stata_background` 的任务与前台命令共享同一把 `_stata_lock` —— 任务运行期间其他工具调用会**阻塞等待**，`stata_task_status` 不受此限（不持锁）。它的价值是交互模型：提交不阻塞、进度可查、可显式取消、单块超时上限放宽到 3600s，而不是并发提速。
