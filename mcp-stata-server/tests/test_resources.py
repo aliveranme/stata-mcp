@@ -4,8 +4,6 @@
 """
 
 import base64
-import os
-import time
 from unittest.mock import patch
 
 import pytest
@@ -227,12 +225,11 @@ def test_save_dataset_does_not_register_on_error(tmp_path):
 def test_stata_run_save_output_registers_and_passes_path(tmp_path):
     p = tmp_path / "big.txt"
     p.write_text("dummy")
-    with patch("server._run_stata_command", return_value="ok") as mock_run:
+    with patch("server._execute_safe", return_value=(0, "ok")) as execute:
         result = stata_run("display 1", save_output=str(p))
     assert "资源 URI" in result
-    mock_run.assert_called_once()
-    kwargs = mock_run.call_args.kwargs
-    assert kwargs.get("full_output_path") == server._normalize_path(str(p))
+    execute.assert_called_once()
+    assert execute.call_args.kwargs["full_output"].closed
     assert _resource_lookup(str(p)) is not None
 
 
@@ -241,15 +238,11 @@ def test_stata_run_save_output_error_still_registers(tmp_path):
     p = tmp_path / "err.txt"
     p.write_text("dummy")
 
-    def fake_run(cmd, page=1, timeout=60, require_file=None, full_output_path=None):
-        # 模拟真实 _run_stata_command：截断 + 写入错误输出
-        with open(full_output_path, "wb") as f:
-            f.write("[返回码: 1] boom\n".encode())
-        now = time.time() + 1
-        os.utime(full_output_path, (now, now))
-        return server._make_error_result("[返回码: 1] boom")
+    def fake_execute(cmd, timeout, full_output):
+        full_output.write(b"boom\n")
+        return 1, "boom"
 
-    with patch("server._run_stata_command", side_effect=fake_run):
+    with patch("server._execute_safe", side_effect=fake_execute):
         result = stata_run("display 1", save_output=str(p))
     assert isinstance(result, ToolResult) and result.is_error
     assert "完整输出已保存" in _text(result)
@@ -260,12 +253,23 @@ def test_stata_run_save_output_early_rejection_not_registered(tmp_path):
     """空命令/超长命令在 _run_stata_command 内早退（不触碰文件）：不得登记陈旧文件。"""
     p = tmp_path / "stale.txt"
     p.write_text("old stale content")
-    with patch("server._run_stata_command", return_value=server._make_error_result("(无有效命令)")):
-        result = stata_run("   ", save_output=str(p))
+    result = stata_run("* comment", save_output=str(p))
     assert isinstance(result, ToolResult) and result.is_error
     assert "完整输出已保存" not in _text(result)
     assert _resource_lookup(str(p)) is None
     assert p.read_text() == "old stale content"  # 陈旧文件原封未动
+
+
+def test_output_failure_stops_chain_and_does_not_claim_complete_file(tmp_path):
+    target = tmp_path / "partial.txt"
+    target.write_text("previous result")
+    _register_resource(str(target), "previous export")
+    with patch("server._execute_safe", side_effect=OSError("disk full")) as execute:
+        result = stata_run("display 1\ndisplay 2", save_output=str(target))
+    assert execute.call_count == 1
+    assert result.is_error and "disk full" in _text(result)
+    assert "完整输出已保存" not in _text(result)
+    assert _resource_lookup(str(target)) is None
 
 
 def test_stata_run_save_output_path_validated(tmp_path):

@@ -150,6 +150,45 @@ def test_generate_mcp_json_backs_up_unparsable_file(tmp_path, setup_mod):
     assert "stata" in _read_json(target)["mcpServers"]
 
 
+def test_generate_mcp_json_merges_utf8_bom_config(tmp_path, setup_mod):
+    target = tmp_path / ".mcp.json"
+    target.write_text('{"mcpServers":{"other":{"command":"node"}}}', encoding="utf-8-sig")
+
+    assert setup_mod.generate_mcp_json(str(tmp_path), "/py", "/stata")
+    assert _read_json(target)["mcpServers"]["other"] == {"command": "node"}
+    assert not (tmp_path / ".mcp.json.bak").exists()
+
+
+def test_generate_mcp_json_preserves_earlier_backup(tmp_path, setup_mod):
+    (tmp_path / ".mcp.json.bak").write_bytes(b"first config")
+    (tmp_path / ".mcp.json").write_bytes(b"\xff")
+
+    assert setup_mod.generate_mcp_json(str(tmp_path), "/py", "/stata")
+    assert (tmp_path / ".mcp.json.bak").read_bytes() == b"first config"
+    assert (tmp_path / ".mcp.json.bak.1").read_bytes() == b"\xff"
+
+
+def test_generate_mcp_json_stops_if_backup_fails(tmp_path, setup_mod, monkeypatch):
+    target = tmp_path / ".mcp.json"
+    target.write_bytes(b"{invalid")
+
+    def fail_copy(src, dst):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(setup_mod.shutil, "copyfileobj", fail_copy)
+    assert not setup_mod.generate_mcp_json(str(tmp_path), "/py", "/stata")
+    assert target.read_bytes() == b"{invalid"
+    assert not (tmp_path / ".mcp.json.bak").exists()
+
+
+def test_detect_linux_be_library(tmp_path, setup_mod, monkeypatch):
+    monkeypatch.setattr(setup_mod.sys, "platform", "linux")
+    (tmp_path / "libstata.so").touch()
+    (tmp_path / "utilities" / "pystata").mkdir(parents=True)
+    assert setup_mod._detect_edition(tmp_path) == "be"
+    assert not setup_mod.verify_stata(tmp_path, "be")
+
+
 @pytest.mark.parametrize("payload", [[], "text", 42, None])
 def test_generate_mcp_json_backs_up_non_dict_json(tmp_path, payload, setup_mod):
     """合法 JSON 但顶层非 dict 时也要备份 —— 此前这条路径静默丢弃用户数据。
@@ -252,13 +291,9 @@ def test_find_stata_uses_env_home_when_valid(tmp_path, setup_mod, monkeypatch):
 
 
 def test_install_deps_pins_fastmcp_lower_bound(tmp_path, setup_mod, monkeypatch):
-    """安装命令必须带上 ``>=3.2.0`` 下界。
+    """安装命令必须带上 ``>=3.4.0`` 下界。
 
-    server.py 从 ``fastmcp.tools.base`` 导入 ToolResult，该模块 3.2.0 才出现，
-    低版本 import 即崩。而这是新用户唯一的自动安装路径，此前装的是无版本约束的
-    裸 ``fastmcp``：venv 里若已有更低版本，uv/pip 报 already-satisfied rc=0，
-    install_deps 打印 ✓ 成功，直到 Step 4 才以截尾 stderr 暴露 ModuleNotFoundError
-    —— 诊断远离根因。requirements.txt / pyproject.toml 里的下界声明无人消费。
+    早期版本虽然能启动服务，但 ToolResult 不接受 is_error，工具报错时会抛异常。
     """
     calls = []
 
@@ -271,7 +306,7 @@ def test_install_deps_pins_fastmcp_lower_bound(tmp_path, setup_mod, monkeypatch)
 
     assert setup_mod.install_deps(str(tmp_path), _REPO_ROOT) is True
     spec = [tok for cmd in calls for tok in cmd if tok.startswith("fastmcp")]
-    assert spec and all(">=3.2.0" in tok for tok in spec), calls
+    assert spec and all(">=3.4.0" in tok for tok in spec), calls
 
 
 def test_install_deps_pip_fallback_pins_lower_bound(tmp_path, setup_mod, monkeypatch):
@@ -286,7 +321,7 @@ def test_install_deps_pip_fallback_pins_lower_bound(tmp_path, setup_mod, monkeyp
 
     assert setup_mod.install_deps(str(tmp_path), _REPO_ROOT) is True
     spec = [tok for cmd in calls for tok in cmd if tok.startswith("fastmcp")]
-    assert spec and all(">=3.2.0" in tok for tok in spec), calls
+    assert spec and all(">=3.4.0" in tok for tok in spec), calls
 
 
 def test_install_deps_reports_timeout_instead_of_raising(tmp_path, setup_mod, monkeypatch):
@@ -310,7 +345,7 @@ def test_fastmcp_spec_matches_requirements_and_pyproject(setup_mod):
     """setup.py 的下界必须与 requirements.txt / pyproject.toml 一致。
 
     三处各自声明同一个约束，而只有 setup.py 那处会被新用户实际执行 ——
-    没有守卫就会像此前那样漂移（元数据写 >=3.2.0，安装的却是裸 fastmcp）。
+    没有守卫就会像此前那样漂移（元数据写 >=3.4.0，安装的却是裸 fastmcp）。
     """
     import re
 
@@ -324,6 +359,9 @@ def test_fastmcp_spec_matches_requirements_and_pyproject(setup_mod):
 
     pyproject = open(os.path.join(server_dir, "pyproject.toml"), encoding="utf-8").read()
     assert f"fastmcp{bound.group(1)}" in pyproject
+    for launcher in ("npm-package/index.js", "mcpb/server/index.py"):
+        with open(os.path.join(_REPO_ROOT, launcher), encoding="utf-8") as f:
+            assert spec in f.read(), launcher
 
 
 def test_generate_mcp_json_reports_preserved_custom_env(tmp_path, setup_mod, capsys):

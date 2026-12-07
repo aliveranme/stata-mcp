@@ -99,8 +99,7 @@ stata-mcp/
 执行前: _drain_output(50ms)  — 短排空残留缓冲（指数退避 1→20ms）
 执行中: StataSO_Execute       — 同步调用，60s 超时看门狗（长命令可显式传 timeout）
 执行后: 快轮询(指数退避 1→20ms) — 收集主体输出，3次空转即退出
-        _drain_output()       — 智能清尾三档：干净退出的小输出 5ms
-                                | 未干净退出的小输出 50ms | ≥10K 大输出 100ms
+        _drain_output()       — 清尾窗口：小输出 5ms，≥10K 大输出 100ms
         截断 120K chars        — 防止 MCP 缓冲溢出
         自动分页 4K chars       — 大输出自动分页，支持 stata_more 翻页
 ```
@@ -227,14 +226,13 @@ do 文件常在开头写 `ssc install foo`，内联执行会让整段脚本卡�
 
 ### 长任务控制（后台任务）
 
-后台任务**不改变并发性**（Stata DLL 单线程，`_bg_worker` 同样持 `_stata_lock`），改变的是
-**交互模型**：提交方立即拿到 task_id，不必在 MCP 请求里阻塞数分钟；进度可轮询、任务可
-显式取消，单块超时上限放宽到 3600s。
+`_submit_bg_task` 返回任务号，单个工作线程按提交顺序处理队列，队列清空后退出。
+排队和运行中的任务合计最多 10 个。`_bg_worker` 持有 `_stata_lock` 执行任务的所有块，
+单块超时上限为 3600 秒。状态查询和取消请求只需要任务锁。
 
-- **取消语义**：`_bg_cancel` 置位 `cancel_requested`；任务正卡在 `StataSO_Execute` 里
-  （`in_execute`）时同时 `_set_break()` —— 与超时看门狗的跨线程 SetBreak 是同一个已接受的
-  并发风险。块与块之间靠命令返回后检查取消标志终止，因此**晚到的 break 不会被下一条
-  命令消费**（不再复现「打断下一条无辜命令」的历史缺陷）。
+- **取消语义**：`_bg_cancel` 设置 `cancel_event`。排队任务立即转为 `cancelled` 并释放名额。
+  执行中的命令由看门狗在 `break_guard` 内检查 `exec_done` 后请求中断。工作线程保留已取得的输出，
+  并在执行下一块前检查取消事件。
 - **进度粒度**：以「命令块」为单位（当前块/总块数），do 文件整体是一条命令块，粒度到此为止。
 
 ### 实战压力测试发现与修复（2026-08，6 路并行真实 Stata 19.5 实测）
@@ -584,7 +582,7 @@ server 选择「始终允许」）。
 - **无类型检查**：无 `mypy`、`pre-commit`。server.py 混合中英文标识符。
 - **`setup.py` 自动检测只覆盖标准安装位置**：macOS 扫 `/Applications` 与 `~/Applications`，Windows 扫 `ProgramFiles`/`ProgramFiles(x86)`/`D:`/`E:`，Linux 扫 `/usr/local`、`/opt`。装在其他位置（实测外置卷 `/Volumes/ccc/Applications/StataNow` 即检测不到）时 `find_stata_installation()` 返回 `(None, None)` —— 需先设 `STATA_HOME` 环境变量再跑。这不是缺陷，但文档要说清，否则用户会以为「不支持我的系统」。
 - **`setup.py` 的测试覆盖仅限纯函数部分**：`tests/test_setup_script.py` 按路径加载仓库根的 `setup.py`（顶层只有定义，入口在 `if __name__ == "__main__"` 之下，可安全导入），覆盖 `generate_mcp_json` 的合并语义与失败路径、`install_deps` 的版本下界与超时、`find_stata_installation` 的 `STATA_HOME` 分支。**未覆盖**：`create_venv`（真建 venv）、`test_server`（真起进程）、`main()` 的交互式输入分支 —— 这些需要真实子进程或 stdin，留给手工验证。
-  - `FASTMCP_SPEC` 在 `setup.py`、`requirements.txt`、`pyproject.toml` 三处各有声明，但只有 `setup.py` 那处会被新用户实际执行；`test_fastmcp_spec_matches_requirements_and_pyproject` 守住三者一致，防止再次出现「元数据写 `>=3.2.0`、安装的却是裸 `fastmcp`」。
+  - `setup.py`、`requirements.txt`、`pyproject.toml` 与 npm 启动器要求 `fastmcp>=3.4.0`。3.2.x 和 3.3.x 能导入 `ToolResult`，但无法用 `is_error=True` 返回工具错误。`test_fastmcp_spec_matches_requirements_and_pyproject` 检查安装入口的依赖下界。
 - **日志写入文件**：server.py 已将日志同时输出到 stderr 和 `mcp-stata-server/logs/stata-mcp.log`，MCP 传输中断后仍可排查。
 - **`stata_export_excel` 的 results=True 需要先运行过回归模型**：会用 `esttab` 导出估计结果；执行前先用裸 `which estout` 探测（**不能加 `capture`** —— 那会吞掉错误使 rc 恒为 0，探测形同虚设），**estout 缺失则直接报错**，提示用 `stata_install_package("estout", source="ssc")` 手动安装。**不要内嵌 `ssc install`** —— 但原因不是「损坏 DLL」。实测（Stata 19.5 MP，macOS）：`ssc install` 是网络阻塞调用，同一个包耗时在 **3–13s 间波动**，慢/不可达网络下更久；它整段独占 `_stata_lock` 阻塞整个 server。**看门狗超时对它是生效的**：装超过 timeout 时 `SetBreak` 会**干净中断**（实测 rdrobust 在 10s 下限被 break，返回超时提示，会话健康、包不残留半装状态；`timeout=1/2` 的 fre/mdesc 没被 break 只是它们在 10s 下限前就装完了）。**全程无 DLL 损坏**——多场景复现，break 后 `display`/`summarize`/`regress` 全正常。真正的问题只是：内嵌进分析步骤时，一个几秒到十几秒的网络阻塞会意外冻结整个流程。故包安装走专用的 `stata_install_package`（用户可控时机、`timeout` 参数真实兜底）。
 - **超时看门狗线程安全**：Stata DLL 不提供官方线程安全的中断机制。看门狗在命令超时时调用 `StataSO_SetBreak`，与执行线程的 `StataSO_Execute` 存在极小并发风险。当前的缓解是串行锁、较低的默认超时（60s）与锁内二次确认；本条此前还写有「连续 break 熔断」，代码中并不存在，已删除。**二次确认此前留有窗口**：主线程在 `StataSO_Execute` 返回后还要走完 `RedirectOutput.__exit__` 与临时文件清理才置位事件，看门狗恰在这段间隙确认时仍读到未完成，于是 break 落在命令结束之后并被下一条命令消费（表现为无关的 rc=1）。现已闭合 —— 命令一返回就立即置位，且置位与看门狗的「确认+break」共用 `break_guard`。剩余风险是 `SetBreak` 与 `StataSO_Execute` 本身的 DLL 层并发，无法在 Python 侧消除。建议长命令显式拆分或使用更大的 timeout 参数。

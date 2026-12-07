@@ -178,6 +178,25 @@ def test_background_task_cancel(stata):
             break
         time.sleep(0.2)
     assert "cancelled" in status, status
+    assert _ok(stata.stata_run("display 42")).strip() == "42"
+
+
+def test_background_cancel_queued_preserves_session(stata):
+    _ok(stata.stata_run("scalar queue_cancel_marker = 0"))
+    try:
+        with stata._stata_lock:
+            submitted = _ok(stata.stata_background("scalar queue_cancel_marker = 1"))
+            tid = submitted.split(":")[1].split()[0]
+            _ok(stata.stata_task_cancel(tid))
+            assert "cancelled" in _ok(stata.stata_task_status(tid))
+            assert "未执行" in result_text(stata.stata_task_result(tid))
+            worker = stata._bg_thread
+        if worker is not None:
+            worker.join(5)
+            assert not worker.is_alive()
+        assert _ok(stata.stata_run("display scalar(queue_cancel_marker)")).strip() == "0"
+    finally:
+        _ok(stata.stata_run("scalar drop queue_cancel_marker"))
 
 
 # ===========================================================================

@@ -156,10 +156,13 @@ def _edition_artifacts(root, edition):
             os.path.join(app, "Contents", "MacOS", f"libstata-{edition}.dylib"),
             app,
         ]
-    return [
+    candidates = [
         os.path.join(root, f"libstata-{edition}.so"),
         os.path.join(root, f"stata-{edition}"),
     ]
+    if edition == "be":
+        candidates.append(os.path.join(root, "libstata.so"))
+    return candidates
 
 
 def _detect_edition(path):
@@ -317,12 +320,8 @@ def get_python_exe(venv_dir):
     return os.path.join(venv_dir, "bin", "python")
 
 
-# server.py 从 fastmcp.tools.base 导入 ToolResult，该模块 3.2.0 才出现 ——
-# 低版本 import 即崩。安装命令必须自带下界：venv 里若已有更低版本，uv/pip 会报
-# already-satisfied rc=0，install_deps 打印 ✓ 成功，直到 Step 4 才以截尾 stderr
-# 暴露 ModuleNotFoundError，诊断远离根因。requirements.txt 与 pyproject.toml
-# 里的同一下界没有任何自动路径会消费，故在此显式重复（有测试守住二者一致）。
-FASTMCP_SPEC = "fastmcp>=3.2.0"
+# ToolResult 从 3.4.0 起才支持服务器返回工具错误所需的 is_error 参数。
+FASTMCP_SPEC = "fastmcp>=3.4.0"
 
 
 def install_deps(venv_dir, project_root):
@@ -370,7 +369,7 @@ def install_deps(venv_dir, project_root):
         print(f"  {red('✗')} 安装超时（{e.timeout} 秒）—— 网络可能较慢")
         print(
             "    请检查网络后重跑 setup.py，或手动执行："
-            f"\n      {python_exe} -m pip install {FASTMCP_SPEC}"
+            f'\n      "{python_exe}" -m pip install "{FASTMCP_SPEC}"'
         )
         return False
     if result.returncode != 0:
@@ -387,13 +386,32 @@ def install_deps(venv_dir, project_root):
 
 
 def _backup_mcp_json(path, reason):
-    """把无法使用的 .mcp.json 备份为 .bak 并说明原因。"""
+    """备份已有内容，保留历次备份；失败时停止本次更新。"""
     backup = path + ".bak"
+    index = 0
+    created = False
     try:
-        shutil.copy2(path, backup)
+        with open(path, "rb") as source:
+            while True:
+                try:
+                    fd = os.open(backup, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                    created = True
+                    break
+                except FileExistsError:
+                    index += 1
+                    backup = f"{path}.bak.{index}"
+            with os.fdopen(fd, "wb") as dest:
+                shutil.copyfileobj(source, dest)
         print(f"  {yellow('⚠')} 现有 .mcp.json {reason}，已备份为 {backup}")
-    except OSError:
-        print(f"  {yellow('⚠')} 现有 .mcp.json {reason}，将被覆盖")
+        return True
+    except OSError as e:
+        print(f"  {red('✗')} 无法备份 .mcp.json（{e}），已停止更新")
+        if created:
+            try:
+                os.unlink(backup)
+            except OSError as cleanup_error:
+                print(f"  {yellow('⚠')} 无法清理不完整的备份 {backup}（{cleanup_error}）")
+        return False
 
 
 def generate_mcp_json(project_root, python_exe, stata_home, stata_edition="mp"):
@@ -417,24 +435,29 @@ def generate_mcp_json(project_root, python_exe, stata_home, stata_edition="mp"):
     mcp_json_path = os.path.join(project_root, ".mcp.json")
 
     existing = {}
-    if os.path.isfile(mcp_json_path):
-        try:
-            with open(mcp_json_path, encoding="utf-8") as f:
-                loaded = json.load(f)
-        except (OSError, json.JSONDecodeError) as e:
-            _backup_mcp_json(mcp_json_path, f"无法解析（{e}）")
-        else:
-            if isinstance(loaded, dict):
-                existing = loaded
-            else:
-                # 合法 JSON 但顶层不是对象（[]、null、字符串…）—— 同样是「用不了
-                # 的既有内容」，必须走与解析失败相同的备份路径，不能静默覆盖。
-                _backup_mcp_json(mcp_json_path, f"顶层不是 JSON 对象（{type(loaded).__name__}）")
+    try:
+        with open(mcp_json_path, encoding="utf-8-sig") as f:
+            loaded = json.load(f)
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        print(f"  {red('✗')} 无法读取 .mcp.json（{e}），已停止更新")
+        return False
+    except (UnicodeDecodeError, json.JSONDecodeError) as e:
+        if not _backup_mcp_json(mcp_json_path, f"无法解析（{e}）"):
+            return False
+    else:
+        if isinstance(loaded, dict):
+            existing = loaded
+        elif not _backup_mcp_json(mcp_json_path, f"顶层不是 JSON 对象（{type(loaded).__name__}）"):
+            return False
 
     servers = existing.get("mcpServers")
     if not isinstance(servers, dict):
-        if "mcpServers" in existing:
-            _backup_mcp_json(mcp_json_path, "的 mcpServers 不是 JSON 对象")
+        if "mcpServers" in existing and not _backup_mcp_json(
+            mcp_json_path, "的 mcpServers 不是 JSON 对象"
+        ):
+            return False
         servers = {}
 
     # 保留 stata 条目上用户自加的键（type/cwd/…）与环境变量（如沙箱白名单），
@@ -452,20 +475,27 @@ def generate_mcp_json(project_root, python_exe, stata_home, stata_edition="mp"):
     servers["stata"] = entry
     existing["mcpServers"] = servers
 
-    tmp_path = mcp_json_path + ".tmp"
+    tmp_path = None
     try:
-        with open(tmp_path, "w", encoding="utf-8") as f:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=project_root, prefix=".mcp.json.", delete=False
+        ) as f:
+            tmp_path = f.name
             json.dump(existing, f, indent=2, ensure_ascii=False)
             f.write("\n")
         os.replace(tmp_path, mcp_json_path)
     except OSError as e:
-        try:
-            os.unlink(tmp_path)
-        except OSError:
-            pass
         print(f"  {red('✗')} 写入 .mcp.json 失败（{e}）—— 原文件未改动")
         print(f"    请检查磁盘空间与 {mcp_json_path} 的写权限后重试。")
         return False
+    finally:
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except FileNotFoundError:
+                pass
+            except OSError as e:
+                print(f"  {yellow('⚠')} 无法清理临时配置 {tmp_path}（{e}）")
 
     others = [k for k in servers if k != "stata"]
     print(f"  {green('✓')} .mcp.json 已更新")

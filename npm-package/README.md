@@ -6,7 +6,7 @@ MCP server 通过 [pystata](https://www.stata.com/python/) 驱动真实 Stata：
 
 - **Python 3.10+**
 - **真实 Stata**（StataNow 19 / Stata 18，任意版本 mp/se/be）—— pystata 由 Stata 自带，从 `STATA_HOME/utilities` 加载
-- 可选：`uv`（自动安装 fastmcp 依赖）；无 uv 时需 `pip install fastmcp>=3.2.0`
+- 可选：`uv`（自动安装 fastmcp 依赖）；无 uv 时需 `pip install "fastmcp>=3.4.0"`
 
 ## 使用
 

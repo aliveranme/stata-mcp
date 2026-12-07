@@ -87,6 +87,32 @@ class McpClient:
             pass
 
 
+def test_stdio_startup_and_shutdown_emit_only_jsonrpc():
+    """读到 EOF，捕获解释器退出时才刷出的启动文本。"""
+    launcher = os.path.join(os.path.dirname(__file__), "..", "..", "npm-package", "index.js")
+    request = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-11-25",
+            "capabilities": {},
+            "clientInfo": {"name": "stdio-check", "version": "1"},
+        },
+    }
+    process = subprocess.run(
+        ["node", launcher],
+        env={**os.environ, "PYTHON": sys.executable},
+        input=(json.dumps(request) + "\n").encode(),
+        capture_output=True,
+        timeout=60,
+        check=True,
+    )
+    messages = [json.loads(line) for line in process.stdout.splitlines()]
+    assert all(message["jsonrpc"] == "2.0" for message in messages)
+    assert any(message.get("id") == 1 and "result" in message for message in messages)
+
+
 @pytest.fixture(scope="module")
 def client():
     c = McpClient()
@@ -156,17 +182,11 @@ def test_tool_call_result_structure(session, client):
 
 
 def test_unknown_method_returns_jsonrpc_error(session, client):
-    """未知方法返回 JSON-RPC error（含 code/message）。
-
-    记录 2025-11-25 符合性审查结论 F2：mcp SDK 对 ClientRequest 联合类型校验先于
-    -32601 分发，未知方法落到 -32602（Invalid request parameters）。规范预期 -32601
-    (Method not found)。此偏差来自上游 SDK，server.py 在 stdio transport 层难以覆盖；
-    断言当前实际码，防止无感漂移。
-    """
+    """未知方法返回 Method not found；旧版 MCP SDK 在请求校验阶段报 Invalid params。"""
     client.send({"jsonrpc": "2.0", "id": 9, "method": "bogus/method", "params": {}})
     r = client.recv()
     assert "error" in r
-    assert r["error"]["code"] == -32602  # F2：上游 SDK 行为（规范预期 -32601）
+    assert r["error"]["code"] in (-32601, -32602)
     assert "message" in r["error"]
     assert r.get("id") == 9
 

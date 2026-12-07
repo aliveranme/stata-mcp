@@ -27,6 +27,7 @@ import sys
 import threading
 import time
 import uuid
+from contextlib import nullcontext, redirect_stdout
 from dataclasses import dataclass, field
 from logging.handlers import RotatingFileHandler
 from urllib.parse import unquote
@@ -211,7 +212,9 @@ except ImportError as e:
     sys.exit(1)
 
 try:
-    config.init(STATA_EDITION, splash=False)
+    # splash=False 仍会打印 profile.do 的启动消息，stdio 的 stdout 专用于 JSON-RPC。
+    with redirect_stdout(sys.stderr):
+        config.init(STATA_EDITION, splash=False)
     # 关键: 关闭流式输出，避免额外线程干扰 MCP stdio
     config.stconfig["streamout"] = "off"
     logger.info(
@@ -249,6 +252,14 @@ from fastmcp import FastMCP  # noqa: E402
 from fastmcp.tools.base import ToolResult  # noqa: E402
 from mcp.types import ToolAnnotations  # noqa: E402
 
+try:
+    from fastmcp.resources import ResourceSecurity
+except ImportError:  # Earlier FastMCP releases have no resource security keyword.
+    _file_template_options = {}
+else:
+    # This template identifies registered exports by their absolute paths.
+    _file_template_options = {"security": ResourceSecurity(reject_absolute_paths=False)}
+
 # 禁用 FastMCP 启动时联网检查更新：加速 stdio 启动并避免在 SOCKS/HTTP 代理环境下抛 socksio 缺失异常
 os.environ.setdefault("FASTMCP_CHECK_FOR_UPDATES", "off")
 try:
@@ -261,7 +272,7 @@ mcp = FastMCP(
     # serverInfo.version 必须反映**项目**版本而非 fastmcp 框架版本（规范要求
     # serverInfo{name,version}，实测审查发现不传 version 时回退到 fastmcp 版本）。
     # 发版时同步：与 npm-package/package.json / pyproject.toml / git tag 对齐。
-    version="1.0.10",
+    version="1.0.11",
     instructions=(
         "执行 Stata 命令、管理数据处理工作流、安装扩展包。"
         "可执行 do 文件、交互式命令、安装和管理 Stata 扩展包、"
@@ -565,7 +576,7 @@ def _ping_stata() -> bool:
 def _execute_safe(
     cmd: str,
     timeout: int = 60,
-    full_output_path: str | None = None,
+    full_output: io.BufferedWriter | None = None,
     cancel_event: threading.Event | None = None,
 ) -> tuple:
     """安全执行 Stata 命令，包含预检 + 崩溃恢复。
@@ -580,7 +591,7 @@ def _execute_safe(
     Args:
         cmd: Stata 命令字符串。
         timeout: 超时秒数（默认 60）。
-        full_output_path: 透传给 _execute_single，用于 save_output 的完整输出落盘。
+        full_output: 透传给 _execute_single，用于 save_output 的完整输出落盘。
         cancel_event: 透传给 _execute_single 的看门狗（后台任务显式取消）。
 
     Returns:
@@ -605,9 +616,7 @@ def _execute_safe(
         logger.debug("Skipped ping (cached %.1fs ago)", ping_age)
 
     # --- 执行 ---
-    rc, out = _execute_single(
-        cmd, timeout, full_output_path=full_output_path, cancel_event=cancel_event
-    )
+    rc, out = _execute_single(cmd, timeout, full_output=full_output, cancel_event=cancel_event)
 
     # --- 崩溃检测与恢复 ---
     if rc == 999:
@@ -720,7 +729,7 @@ def _cleanup_temp_block(path: str | None) -> None:
 def _execute_single(
     cmd: str,
     timeout: int = 60,
-    full_output_path: str | None = None,
+    full_output: io.BufferedWriter | None = None,
     cancel_event: threading.Event | None = None,
 ) -> tuple:
     """执行单条 Stata 命令，返回 (return_code, output_text)。
@@ -728,17 +737,12 @@ def _execute_single(
     使用 RedirectOutput 防止 Stata 输出泄漏到 MCP stdio 通道。
     内置超时保护：命令执行超过 timeout 秒时调用 StataSO_SetBreak 中断。
 
-    **输出收集优化**：指数退避快轮询 + 三档智能清尾。
-    - 阶段 1 快轮询：间隔 1ms 起、每次翻倍封顶 20ms，连续 3 次空转即干净退出
-    - 阶段 2 清尾按情形分三档（见下方实现）：
-      干净退出的小输出 5ms | 未干净退出的小输出 50ms | ≥10K 的大输出 100ms
+    连续 3 次空轮询后再收集延迟到达的输出；大输出采用更长的清尾窗口。
 
     Args:
         cmd: Stata 命令字符串。
         timeout: 超时秒数（默认 60）。
-        full_output_path: 非空时，把**完整**输出（不受 120K 上限裁剪）追加写入
-            该文件（二进制模式）。用于 save_output：超限输出的后半段交给文件，
-            调用方再把它登记为资源供客户端读取。调用方负责先截断旧文件。
+        full_output: 可选的二进制输出流，由调用方管理，接收未裁剪的 UTF-8 输出。
         cancel_event: 非空时，看门狗同时监听该事件 —— 置位即以与超时相同的
             锁内二次确认发出 SetBreak，使「显式取消」与「超时」走同一条安全
             路径，杜绝取消的 break 晚到被下一条命令消费。
@@ -753,9 +757,6 @@ def _execute_single(
         logger.exception("无法为多行命令块创建临时 do 文件: %s", cmd[:80])
         return 1, f"错误: 无法创建临时 do 文件执行多行命令块: {e}"
 
-    # 执行前排空残留缓冲（最短 drain）
-    _drain_output(min_wait=0.05, quiet_gap=0.01)
-
     # 超时看门狗（防止 StataSO_Execute 挂起导致 MCP 通信阻塞）
     exec_done = threading.Event()
     # 把「确认命令未完成」与「发出 break」合成一个原子步骤。裸的二次确认
@@ -767,128 +768,93 @@ def _execute_single(
 
     def _timeout_watchdog():
         nonlocal did_break
-        # 等待 完成 / 超时 / 取消 三者竞态，50ms 轮询粒度。超时与取消都走锁内
-        # 二次确认 —— 确认 exec_done 未置位才 break，于是 break 永远不会晚到
-        # 被下一次 StataSO_Execute（无关命令）消费。
-        deadline = time.time() + timeout
-        while not exec_done.wait(timeout=0.05):
+        # 前台命令只等待完成或超时；后台命令还需每 50ms 检查显式取消。
+        if cancel_event is None:
+            if exec_done.wait(timeout):
+                return
+        else:
+            deadline = time.monotonic() + timeout
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                if exec_done.wait(min(0.05, remaining)):
+                    return
+                if cancel_event.is_set():
+                    break
+        with break_guard:
+            if exec_done.is_set():
+                return
             if cancel_event is not None and cancel_event.is_set():
-                with break_guard:
-                    if exec_done.is_set():
-                        return
-                    logger.info("Stata command cancelled, issuing break: %s", cmd[:80])
-                    did_break = True
-                    _set_break()
-                return
-            if time.time() >= deadline:
-                with break_guard:
-                    # 锁内二次确认：主线程置位 exec_done 同样要拿这把锁，于是
-                    # 「确认未完成」与「发出 break」之间不可能再插入命令的完成。
-                    if exec_done.is_set():
-                        return
-                    logger.warning(
-                        "Stata command timed out (>%ss), issuing break: %s", timeout, cmd[:80]
-                    )
-                    # 先置位再 break：主线程要拿到锁才能往下走，因此不会读到
-                    # 「break 已发出但 did_break 仍为 False」的中间态 —— 那会让
-                    # 它既不清 break 残渣，也不追加超时说明，只看到一个通用 rc=1。
-                    did_break = True
-                    _set_break()
-                return
-
-    watch = threading.Thread(target=_timeout_watchdog, daemon=True)
-    watch.start()
+                logger.info("Stata command cancelled, issuing break: %s", cmd[:80])
+            else:
+                logger.warning(
+                    "Stata command timed out (>%ss), issuing break: %s", timeout, cmd[:80]
+                )
+            did_break = True
+            _set_break()
 
     try:
-        with stout.RedirectOutput(stout.StataDisplay(), stout.StataError(), stecho=False):
-            encoded = config.get_encode_str(exec_cmd)
-            rc = config.stlib.StataSO_Execute(encoded, False)
-            # 命令一返回就立即置位，不能等到 RedirectOutput.__exit__ 与临时文件
-            # 清理之后 —— 那段（多行块时含一次磁盘 unlink）足够让看门狗超时。
-            with break_guard:
-                exec_done.set()
-    except Exception as e:
-        logger.exception("StataSO_Execute crashed on: %s", cmd[:80])
-        with break_guard:
-            exec_done.set()
-        return 999, f"StataSO_Execute 崩溃: {e}"
+        _drain_output(min_wait=0.05, quiet_gap=0.01)
+        try:
+            with stout.RedirectOutput(stout.StataDisplay(), stout.StataError(), stecho=False):
+                encoded = config.get_encode_str(exec_cmd)
+                if cancel_event is not None and cancel_event.is_set():
+                    return 1, "(命令已被请求取消，未执行。)"
+                threading.Thread(target=_timeout_watchdog, daemon=True).start()
+                try:
+                    rc = config.stlib.StataSO_Execute(encoded, False)
+                finally:
+                    # 返回或抛错时立即结束监控，避免清理期间向空闲会话发送 break。
+                    with break_guard:
+                        exec_done.set()
+        except Exception as e:
+            logger.exception("StataSO_Execute crashed on: %s", cmd[:80])
+            return 999, f"StataSO_Execute 崩溃: {e}"
     finally:
         # include 已把文件读完，此处删除；放 finally 保证崩溃路径也不残留。
         _cleanup_temp_block(tmp_block)
 
-    # 仅在看门狗触发 break 后排空错误输出
+    # 中断后给 Stata 留出生成诊断文本的时间，随后按常规路径收集并写入文件。
     if did_break:
         time.sleep(0.1)
-        _drain_output(min_wait=0.05)
 
     # --- 自适应输出收集 ---
-    # full_output_path 非空时把**完整**输出（不受 120K 上限裁剪）同步落盘，
-    # 供 save_output 场景将超限输出登记为文件资源回传。调用方负责先截断旧文件。
-    full_fh = None
-    if full_output_path:
-        try:
-            full_fh = open(full_output_path, "ab")
-        except OSError as e:
-            logger.warning("无法打开完整输出文件 %s: %s", full_output_path, e)
     out_buf = io.StringIO()
-    total_len = 0
-    empty_count = 0
-    clean_exit = False  # 阶段 1 是否以「连续 3 次空转」正常退出
+    truncated = False
 
-    # 阶段 1: 快轮询（最多 300 次，连续 3 次空转退出，指数退避）
-    # 优化：取到输出时立即复取（不 sleep），仅空转时退避等待。
+    def collect(chunk: str) -> None:
+        nonlocal truncated
+        if full_output is not None:
+            full_output.write(chunk.encode("utf-8", errors="replace"))
+        room = MAX_OUTPUT_CHARS - out_buf.tell()
+        out_buf.write(chunk[:room])
+        if len(chunk) > room:
+            truncated = True
+
+    empty_count = 0
     sleep_ms = 1
-    attempts = 0
-    while attempts < 300:
+    # 连续有输出时立即读下一块；仅对空轮询退避，防止截断预览时丢失后续文件内容。
+    while empty_count < 3:
         out = config.get_output()
-        attempts += 1
         if out:
-            # 完整输出先落盘（不受上限约束），内存缓冲仍按 120K 裁剪
-            if full_fh is not None:
-                full_fh.write(out.encode("utf-8", errors="replace"))
-            # 必须在写入时按剩余空间裁剪：Stata 可能一次性吐出远超上限的文本
-            # （实测 19980 obs 的 list 单次返回 1,270,888 字符）。先整块写入再
-            # 判断总长，只能停止继续收集，拦不住已经进入缓冲的部分，上限形同虚设。
-            room = MAX_OUTPUT_CHARS - total_len
-            if len(out) >= room:
-                out_buf.write(out[:room])
-                out_buf.write(_TRUNCATION_NOTICE)
-                total_len = MAX_OUTPUT_CHARS
-                break
-            out_buf.write(out)
-            total_len += len(out)
+            collect(out)
             empty_count = 0
             sleep_ms = 1
-            continue  # 立即复取，不 sleep
-        empty_count += 1
-        if empty_count >= 3:
-            clean_exit = True
-            break
-        time.sleep(sleep_ms / 1000.0)
-        sleep_ms = min(sleep_ms * 2, 20)
-
-    # 阶段 2: 智能清尾
-    # - clean_exit 的小输出：阶段 1 已确认输出结束，仅做超短 drain（5ms）兜底
-    #   延迟二次输出，省去原 50ms 空转。
-    # - 未干净退出或大输出：保留原 drain 策略确保完整收集。
-    if total_len < MAX_OUTPUT_CHARS:
-        if clean_exit and total_len < 10_000:
-            tail = _drain_output(min_wait=0.005, quiet_gap=0.002)
-        elif total_len < 10_000:
-            tail = _drain_output(min_wait=0.05, quiet_gap=0.01)
         else:
-            tail = _drain_output(min_wait=0.1, quiet_gap=0.015)
-        if tail:
-            if full_fh is not None:
-                full_fh.write(tail.encode("utf-8", errors="replace"))
-            room = MAX_OUTPUT_CHARS - total_len
-            if len(tail) >= room:
-                out_buf.write(tail[:room])
-                out_buf.write(_TRUNCATION_NOTICE)
-                total_len = MAX_OUTPUT_CHARS
-            else:
-                out_buf.write(tail)
-                total_len += len(tail)
+            empty_count += 1
+            if empty_count < 3:
+                time.sleep(sleep_ms / 1000.0)
+                sleep_ms *= 2
+
+    if out_buf.tell() < 10_000:
+        tail = _drain_output(min_wait=0.005, quiet_gap=0.002)
+    else:
+        tail = _drain_output(min_wait=0.1, quiet_gap=0.015)
+    if tail:
+        collect(tail)
+    if truncated:
+        out_buf.write(_TRUNCATION_NOTICE)
 
     # 看门狗中断后 Stata 返回的是通用错误码（实测 rc=1「未指定的错误」），
     # 单看返回码会让调用方去排查命令语法，故显式点明中断原因与可行的下一步。
@@ -903,9 +869,6 @@ def _execute_single(
                 "如属正常的长耗时任务，请显式传入更大的 timeout；"
                 "若命令可能在 headless 环境挂起，请改用更轻量的写法。)"
             )
-
-    if full_fh is not None:
-        full_fh.close()
 
     return rc, out_buf.getvalue()
 
@@ -1118,8 +1081,6 @@ def _run_stata_command(
     Returns:
         Stata 输出文本（可能包含分页导航）。
     """
-    global _last_output
-
     # 输入验证（返回错误前已缓存的交互由调用方处理，此处直接返回错误结果）
     if not cmd or not cmd.strip():
         return _make_error_result("(无有效命令)")
@@ -1127,14 +1088,6 @@ def _run_stata_command(
         return _make_error_result(
             f"错误: 命令过长（{len(cmd)} 字符），上限 {MAX_COMMAND_LENGTH} 字符"
         )
-    # save_output 语义：覆盖式写入。截断旧文件由本函数负责，各块以追加方式落盘。
-    if full_output_path:
-        try:
-            with open(full_output_path, "wb"):
-                pass
-        except OSError as e:
-            return _make_error_result(f"错误: 无法写入完整输出文件 {full_output_path}: {e}")
-
     with _stata_lock:
         # 锁内路径解析：用 Stata cwd 解析 require_file 为绝对路径并经沙箱权威校验，
         # 再把命令里嵌入的 Python-cwd 路径替换为 Stata 绝对路径。
@@ -1171,119 +1124,143 @@ def _run_stata_command(
                 if err := _audit_block_paths(block):
                     return _make_error_result(err)
 
-        all_buf = io.StringIO()
-        hwritten = False
-        had_error = False
-        for index, block in enumerate(blocks):
-            try:
-                rc, out = _execute_safe(block, timeout, full_output_path=full_output_path)
+        try:
+            output_context = open(full_output_path, "wb") if full_output_path else nullcontext()
+        except OSError as e:
+            return _make_error_result(f"错误: 无法写入完整输出文件 {full_output_path}: {e}")
+        try:
+            with output_context as full_output:
+                result = _run_blocks_locked(blocks, page, timeout, full_output)
+        except Exception as e:
+            if full_output_path:
+                # 覆盖写入已开始，旧的登记记录现在也指向不完整的文件。
+                with _resource_lock:
+                    _resource_registry.pop(full_output_path, None)
+            return _make_error_result(f"执行错误: {e}")
 
-                # RC=998: Stata DLL dead, abort chain
-                if rc == 998:
-                    if hwritten:
-                        all_buf.write("\n")
-                    all_buf.write(out)
-                    hwritten = True
-                    had_error = True
-                    break
+        if full_output_path:
+            err = _register_resource(full_output_path, "stata_run save_output")
+            note = (
+                f"登记为资源失败: {err}" if err else f"资源 URI: {_resource_uri(full_output_path)}"
+            )
+            return _append_text(result, f"\n(完整输出已保存: {full_output_path} | {note})")
+        return result
 
-                # STATA_RC_RECOVERED (997) = 崩溃已恢复，当前命令未执行需重试。
-                # 非致命：输出恢复提示但不标记 had_error / isError，不显示「内部崩溃」。
-                # 中止后续块（break 而非 continue）：当前块未执行，后续块若依赖它会
-                # 在陈旧状态上运行；让用户整体重试整条命令链更安全。
-                if rc == STATA_RC_RECOVERED:
-                    if hwritten:
-                        all_buf.write("\n")
-                    all_buf.write(out.strip())
-                    hwritten = True
-                    break
 
-                # STATA_RC_NO_OUTPUT (3000) = 无错误但无实质输出
-                if rc != 0 and rc != STATA_RC_NO_OUTPUT:
-                    if hwritten:
-                        all_buf.write("\n")
-                    all_buf.write(_format_error(rc, block, out))
-                    hwritten = True
-                    had_error = True
-                    # 首错即停 —— 与 Stata 自身的 do 文件语义一致。此前只有
-                    # 997/998 会中止，而 r(601)/r(198) 与看门狗超时（break 后
-                    # rc=1）都继续执行剩余块。这两类比 997 常见几个数量级，
-                    # 且后果更重：`use` 失败后的 `collapse` 会在**上一个**内存
-                    # 数据集上聚合，`save … , replace` 把错误数据落盘 —— 整体
-                    # 虽标 isError，磁盘破坏已不可逆。
-                    # 想继续执行的用户用 Stata 原生的 `capture`（它让 rc=0）。
-                    remaining = len(blocks) - index - 1
-                    if remaining > 0:
-                        all_buf.write(
-                            f"\n[已跳过后续 {remaining} 条命令]"
-                            " 出错后中止，避免在陈旧/半截状态上继续执行。"
-                            " 如需忽略该错误继续，请在该命令前加 Stata 的 capture 前缀。"
-                        )
-                    break
-                elif out.strip():
-                    if hwritten:
-                        all_buf.write("\n")
-                    all_buf.write(out.strip())
-                    hwritten = True
+class _OutputPreview:
+    """跨块保留有界预览，终止诊断优先于先前的普通输出。"""
 
-            except SystemError as e:
-                if hwritten:
-                    all_buf.write("\n")
-                all_buf.write(f"Stata 系统错误 ({block[:40]}): {e}")
-                hwritten = True
-                had_error = True
-            except Exception:
-                logger.exception("Error executing: %s", block[:200])
-                if hwritten:
-                    all_buf.write("\n")
-                all_buf.write(f"执行错误 ({block[:40]}): {sys.exc_info()[1]}")
-                hwritten = True
-                had_error = True
+    def __init__(self):
+        self.head = io.StringIO()
+        self.truncated = False
+        self.suffix = ""
 
-        full = all_buf.getvalue() if hwritten else _describe_empty_result()
-        # 聚合层同样要收口：_execute_single 的上限只作用于**单个块**，N 个大输出
-        # 块拼起来就是 N × 120K（实测 3 条 list 拼出 360,263 字符）。这里截断后
-        # _last_output 缓存、错误分支与 stata_more(page=0) 才真正受 120K 约束。
-        # 仍先执行完所有块再截断：块的副作用（如 save/export）必须照常发生，
-        # 不能因为输出超限就跳过后续命令。
-        if len(full) > MAX_OUTPUT_CHARS:
-            # 去重截断提示：单块超限时收集层已在块内注入 _TRUNCATION_NOTICE。
-            # 但要收口到 120K 硬上限，并保留提示后的关键信息（如看门狗超时说明）——
-            # 旧实现 `full[:idx] + notice` 在「截断块不是第一个」时 idx>120K 导致
-            # 超过硬上限（实测 170K），且把提示后的超时指引整条丢弃。
-            idx = full.find(_TRUNCATION_NOTICE)
-            if idx != -1:
-                after = full[idx + len(_TRUNCATION_NOTICE) :]  # 提示后内容（超时说明等）
-                room_for_head = MAX_OUTPUT_CHARS - len(_TRUNCATION_NOTICE) - len(after)
-                full = full[: max(0, room_for_head)] + _TRUNCATION_NOTICE + after
-            else:
-                full = full[:MAX_OUTPUT_CHARS] + _TRUNCATION_NOTICE
-            # 最终无条件收口：room_for_head 被钳 0 时 full = notice + after，若 after 仍
-            # 超预算（多块各注入一条 notice）会再次超 120K（实测 240K+）。此处保证硬上限。
-            if len(full) > MAX_OUTPUT_CHARS:
-                full = full[: MAX_OUTPUT_CHARS - len(_TRUNCATION_NOTICE)] + _TRUNCATION_NOTICE
-        with _output_lock:
-            _last_output = full
+    def append(self, text: str) -> None:
+        if not text:
+            return
+        before, marker, after = text.partition(_TRUNCATION_NOTICE)
+        if not self.truncated:
+            room = MAX_OUTPUT_CHARS - self.head.tell()
+            separator = "\n" if self.head.tell() else ""
+            self.head.write(separator[:room])
+            self.head.write(before[: max(0, room - len(separator))])
+            self.truncated = bool(marker) or len(separator) + len(before) > room
+        if marker and after:
+            self.suffix = after[-MAX_OUTPUT_CHARS:]
 
-        # 若任何 block 出错，返回 isError=true
-        if had_error:
-            err_text = full
-            if _TRUNCATION_NOTICE in full:
-                # 错误路径不走 _paginate（无截断页首横幅），把截断提示前置
-                err_text = "(输出已被 120K 上限截断，后半段已丢弃)\n" + err_text
-            return _make_error_result(err_text)
+    def render(self, diagnostic: str = "") -> str:
+        head = self.head.getvalue()
+        tail = self.suffix + ("\n" if head and diagnostic else "") + diagnostic
+        if not self.truncated and len(head) + len(tail) <= MAX_OUTPUT_CHARS:
+            return head + tail
+        before, marker, after = tail.partition(_TRUNCATION_NOTICE)
+        budget = MAX_OUTPUT_CHARS - len(_TRUNCATION_NOTICE)
+        if marker or len(before) > budget:
+            if not marker:
+                # 长诊断的首行含返回码和命令，末尾含 Stata 原文和跳过块数。
+                after = before[-min(1024, budget // 2) :]
+            after = after[-budget:]
+            before = before[: budget - len(after)]
+            room = budget - len(before) - len(after)
+            return head[:room] + before + _TRUNCATION_NOTICE + after
+        return head[: budget - len(tail)] + _TRUNCATION_NOTICE + tail
 
-        # 自动分页：仅当是单条命令且输出超过阈值
-        # truncated 标志：文本已被 120K 上限截断时，让分页页首给出明确提示
-        # （截断原文在文本末尾，翻到最后一页才看得到，首页会误读为完整总量）。
-        truncated = _TRUNCATION_NOTICE in full
-        if len(blocks) == 1 and len(full) > PAGE_SIZE:
-            return _paginate(full, page, truncated=truncated)
-        elif len(blocks) > 1 and len(full) > PAGE_SIZE * 3:
-            # 多命令输出也分页
-            return _paginate(full, page, truncated=truncated)
 
-        return full
+def _run_blocks_locked(
+    blocks: list[str], page: int, timeout: int, full_output: io.BufferedWriter | None
+) -> str | ToolResult:
+    global _last_output
+
+    preview = _OutputPreview()
+    diagnostic = ""
+    had_error = False
+    for index, block in enumerate(blocks):
+        try:
+            rc, out = _execute_safe(block, timeout, full_output=full_output)
+        except Exception as e:
+            logger.exception("Error executing: %s", block[:80])
+            # 文件捕获失败不能登记为完整结果。保留当前调用的诊断和已有输出。
+            with _output_lock:
+                _last_output = preview.render(f"执行错误 ({block[:40]}): {e}")
+                diagnostic = _last_output
+            raise RuntimeError(diagnostic) from e
+
+        # RC=998: Stata DLL dead, abort chain
+        if rc == 998:
+            diagnostic = out
+            had_error = True
+            break
+
+        # STATA_RC_RECOVERED (997) = 崩溃已恢复，当前命令未执行需重试。
+        # 非致命：输出恢复提示但不标记 had_error / isError，不显示「内部崩溃」。
+        # 中止后续块（break 而非 continue）：当前块未执行，后续块若依赖它会
+        # 在陈旧状态上运行；让用户整体重试整条命令链更安全。
+        if rc == STATA_RC_RECOVERED:
+            diagnostic = out.strip()
+            break
+
+        # STATA_RC_NO_OUTPUT (3000) = 无错误但无实质输出
+        if rc != 0 and rc != STATA_RC_NO_OUTPUT:
+            diagnostic = _format_error(rc, block, out)
+            had_error = True
+            # 首错即停 —— 与 Stata 自身的 do 文件语义一致。此前只有
+            # 997/998 会中止，而 r(601)/r(198) 与看门狗超时（break 后
+            # rc=1）都继续执行剩余块。这两类比 997 常见几个数量级，
+            # 且后果更重：`use` 失败后的 `collapse` 会在**上一个**内存
+            # 数据集上聚合，`save … , replace` 把错误数据落盘 —— 整体
+            # 虽标 isError，磁盘破坏已不可逆。
+            # 想继续执行的用户用 Stata 原生的 `capture`（它让 rc=0）。
+            remaining = len(blocks) - index - 1
+            if remaining > 0:
+                diagnostic += (
+                    f"\n[已跳过后续 {remaining} 条命令]"
+                    " 出错后中止，避免在陈旧/半截状态上继续执行。"
+                    " 如需忽略该错误继续，请在该命令前加 Stata 的 capture 前缀。"
+                )
+            break
+        else:
+            preview.append(out.strip())
+
+    full = preview.render(diagnostic) or _describe_empty_result()
+    with _output_lock:
+        _last_output = full
+
+    # 若任何 block 出错，返回 isError=true
+    if had_error:
+        banner = "(输出已被 120K 上限截断)\n" if _TRUNCATION_NOTICE in full else ""
+        return _make_error_result(banner + full)
+
+    # 自动分页：仅当是单条命令且输出超过阈值
+    # truncated 标志：文本已被 120K 上限截断时，让分页页首给出明确提示
+    # （截断原文在文本末尾，翻到最后一页才看得到，首页会误读为完整总量）。
+    truncated = _TRUNCATION_NOTICE in full
+    if len(blocks) == 1 and len(full) > PAGE_SIZE:
+        return _paginate(full, page, truncated=truncated)
+    elif len(blocks) > 1 and len(full) > PAGE_SIZE * 3:
+        # 多命令输出也分页
+        return _paginate(full, page, truncated=truncated)
+
+    return full
 
 
 def _register_resource(path: str, source: str) -> str | None:
@@ -1302,19 +1279,14 @@ def _register_resource(path: str, source: str) -> str | None:
         return f"错误: 无法读取文件大小 — {abs_path}: {e}"
     with _resource_lock:
         existing = _resource_registry.get(abs_path)
-        # 重复登记保留原始来源（实战发现：已由 stata_save_dataset 登记的文件再
-        # 经 stata_register_file 登记，来源被覆盖成后者的工具名，元数据失真）。
-        source = existing["source"] if existing else source
-    entry = {
-        "path": abs_path,
-        "source": source,
-        "mime": _resource_mime(abs_path),
-        "size": size,
-        "ts": time.time(),
-        "uri": _resource_uri(abs_path),
-    }
-    with _resource_lock:
-        _resource_registry[abs_path] = entry
+        _resource_registry[abs_path] = {
+            "path": abs_path,
+            "source": existing["source"] if existing else source,
+            "mime": _resource_mime(abs_path),
+            "size": size,
+            "ts": time.time(),
+            "uri": _resource_uri(abs_path),
+        }
     return None
 
 
@@ -1459,7 +1431,6 @@ class _BackgroundTask:
     current_block: str = ""
     result: str = ""
     is_error: bool = False
-    cancel_requested: bool = False
     cancel_event: threading.Event = field(default_factory=threading.Event)
     created_at: float = field(default_factory=time.time)
     finished_at: float | None = None
@@ -1467,6 +1438,7 @@ class _BackgroundTask:
 
 _bg_tasks: dict[str, _BackgroundTask] = {}
 _bg_lock = threading.Lock()
+_bg_thread: threading.Thread | None = None
 _MAX_BG_TASKS = 10
 _BG_TIMEOUT_MIN = 10
 _BG_TIMEOUT_MAX = 3600
@@ -1486,153 +1458,140 @@ def _prune_bg_tasks() -> None:
 def _bg_worker(task: _BackgroundTask) -> None:
     """后台执行线程：持 _stata_lock 串行执行全部块，逐块上报进度并响应取消。
 
-    取消语义：``_bg_cancel`` 置位 ``cancel_event``（连同 ``cancel_requested``）。
+    取消语义：``_bg_cancel`` 置位 ``cancel_event``。
     任务正卡在 StataSO_Execute 里时，_execute_single 的看门狗观察到事件，以与
     超时相同的锁内二次确认发出 SetBreak —— 因此取消的 break **不可能晚到被
     下一条无关命令消费**。块与块之间靠命令返回后检查取消标志终止。
     """
     with _stata_lock:
-        task.status = "running"
-        buf = io.StringIO()
-        hwritten = False
+        with _bg_lock:
+            if task.status == "cancelled":
+                return
+            task.status = "running"
+        preview = _OutputPreview()
+        diagnostic = ""
         had_error = False
         try:
             task.blocks = _parse_command_blocks(task.command)
         except UnbalancedBlockError as e:
-            task.status = "failed"
-            task.result = f"错误: {e}"
-            task.is_error = True
-            task.finished_at = time.time()
+            _finish_bg_task(task, f"错误: {e}", is_error=True)
             return
         if not task.blocks:
-            task.status = "done"
-            task.result = "(无有效命令)"
-            task.finished_at = time.time()
+            _finish_bg_task(task, "(无有效命令)")
             return
 
         try:
             for index, block in enumerate(task.blocks):
                 # 块间取消检查：不再执行剩余块
-                if task.cancel_requested:
-                    task.status = "cancelled"
-                    task.result = buf.getvalue() + "\n(任务已取消，尚未执行剩余命令)"
-                    task.finished_at = time.time()
-                    return
+                if task.cancel_event.is_set():
+                    break
                 # 后台自由文本同样受路径审计（与 _run_stata_command 一致，仅配置
                 # 白名单时启用）。实战审查发现此前后台块完全跳过审计。
                 if _init_allowed_roots():
                     if err := _audit_block_paths(block):
-                        task.status = "failed"
-                        task.result = err
-                        task.is_error = True
-                        task.finished_at = time.time()
-                        return
+                        diagnostic = err
+                        had_error = True
+                        break
                 task.block_index = index
                 task.current_block = block
                 rc, out = _execute_safe(block, task.timeout, cancel_event=task.cancel_event)
 
                 # 取消请求可能在看门狗窗口内到达（事件触发 SetBreak）：以取消为准
-                if task.cancel_requested:
+                if task.cancel_event.is_set():
                     # 保留已执行部分的输出（含被中断块的产出），并明确是用户取消
                     # 而非失败 —— 实战发现取消前打印的内容曾被整块丢弃。
-                    if out.strip():
-                        if hwritten:
-                            buf.write("\n")
-                        buf.write(out.strip())
-                        hwritten = True
-                    task.status = "cancelled"
-                    task.result = buf.getvalue() + (
-                        f"\n(任务已取消，已执行 {index + 1}/{len(task.blocks)} 块)"
-                    )
-                    task.finished_at = time.time()
-                    return
+                    preview.append(out.strip())
+                    break
                 if rc == 998:
                     had_error = True
-                    if hwritten:
-                        buf.write("\n")
-                    buf.write(out)
-                    hwritten = True
+                    diagnostic = out
                     break
                 if rc == STATA_RC_RECOVERED:
-                    if hwritten:
-                        buf.write("\n")
-                    buf.write(out.strip())
-                    hwritten = True
+                    diagnostic = out.strip()
                     break
                 if rc != 0 and rc != STATA_RC_NO_OUTPUT:
                     had_error = True
-                    if hwritten:
-                        buf.write("\n")
-                    buf.write(_format_error(rc, block, out))
-                    hwritten = True
+                    diagnostic = _format_error(rc, block, out)
                     # 与 _run_stata_command 的首错即停一致：提示剩余块被跳过 + capture 逃生
                     remaining = len(task.blocks) - index - 1
                     if remaining > 0:
-                        buf.write(
+                        diagnostic += (
                             f"\n[已跳过后续 {remaining} 条命令]"
                             " 出错后中止，避免在陈旧/半截状态上继续执行。"
                             " 如需忽略该错误继续，请在该命令前加 Stata 的 capture 前缀。"
                         )
                     break
-                elif out.strip():
-                    if hwritten:
-                        buf.write("\n")
-                    buf.write(out.strip())
-                    hwritten = True
+                else:
+                    preview.append(out.strip())
         except Exception:
             # 兜底：_execute_safe 内任何未预期异常都不允许任务永久停在 running
             logger.exception("后台任务执行异常: %s", task.task_id)
-            task.status = "failed"
-            task.result = buf.getvalue() + "\n(后台任务执行异常，详见服务器日志)"
-            task.is_error = True
-            task.finished_at = time.time()
-            return
+            diagnostic = "(后台任务执行异常，详见服务器日志)"
+            had_error = True
 
-        # 取消可能在最后一块完成到置位状态之间到达：以取消为准
-        if task.cancel_requested:
-            task.status = "cancelled"
-            task.result = buf.getvalue() + "\n(任务已取消)"
-            task.finished_at = time.time()
-            return
+        _finish_bg_task(task, diagnostic, preview=preview, is_error=had_error)
 
-        full = buf.getvalue()
-        if len(full) > MAX_OUTPUT_CHARS:
-            idx = full.find(_TRUNCATION_NOTICE)
-            if idx != -1:
-                after = full[idx + len(_TRUNCATION_NOTICE) :]
-                room_for_head = MAX_OUTPUT_CHARS - len(_TRUNCATION_NOTICE) - len(after)
-                full = full[: max(0, room_for_head)] + _TRUNCATION_NOTICE + after
-            else:
-                full = full[:MAX_OUTPUT_CHARS] + _TRUNCATION_NOTICE
-            # 与 _run_stata_command 一致：最终无条件收口到 120K 硬上限。
-            if len(full) > MAX_OUTPUT_CHARS:
-                full = full[: MAX_OUTPUT_CHARS - len(_TRUNCATION_NOTICE)] + _TRUNCATION_NOTICE
-        task.result = full
-        task.is_error = had_error
-        task.status = "failed" if had_error else "done"
+
+def _finish_bg_task(
+    task: _BackgroundTask,
+    diagnostic: str,
+    *,
+    preview: _OutputPreview | None = None,
+    is_error: bool = False,
+) -> None:
+    with _bg_lock:
+        if task.cancel_event.is_set():
+            note = f"(任务已取消，进度 {task.block_index + 1}/{len(task.blocks)} 块)"
+            diagnostic = f"{diagnostic}\n{note}" if diagnostic else note
+            status = "cancelled"
+        else:
+            status = "failed" if is_error else "done"
+        task.result = preview.render(diagnostic) if preview is not None else diagnostic
+        task.is_error = is_error
         task.finished_at = time.time()
+        task.status = status
+
+
+def _run_bg_queue() -> None:
+    global _bg_thread
+    while True:
+        with _bg_lock:
+            task = next((t for t in _bg_tasks.values() if t.status == "queued"), None)
+            if task is None:
+                _bg_thread = None
+                return
+        try:
+            _bg_worker(task)
+        except Exception:
+            logger.exception("后台任务执行异常: %s", task.task_id)
+            _finish_bg_task(task, "(后台任务执行异常，详见服务器日志)", is_error=True)
 
 
 def _submit_bg_task(command: str, timeout: int) -> str:
     """提交后台任务（入口已完成危险前缀/长度校验），返回 task_id。
 
-    未结束任务（queued/running）计数达上限时拒绝提交 —— 单 DLL 下同时只能有
-    一个在跑，排队的任务多了只会累积 daemon 线程，毫无吞吐收益。
+    单个后台线程按提交顺序执行；未结束任务（queued/running）计数达上限时拒绝提交。
     """
+    global _bg_thread
     with _bg_lock:
         active = sum(1 for t in _bg_tasks.values() if t.status in ("queued", "running"))
         if active >= _MAX_BG_TASKS:
             raise ValueError(
                 f"错误: 已有 {active} 个后台任务在排队/运行（上限 {_MAX_BG_TASKS}）。"
-                "请先等任务结束、取消或调用 stata_clear 后再提交。"
+                "请先等任务结束或取消排队任务后再提交。"
             )
         task_id = uuid.uuid4().hex[:12]
         task = _BackgroundTask(task_id=task_id, command=command, timeout=timeout)
         _bg_tasks[task_id] = task
+        if _bg_thread is None:
+            _bg_thread = threading.Thread(target=_run_bg_queue, daemon=True, name="stata-bg-queue")
+            try:
+                _bg_thread.start()
+            except RuntimeError:
+                _bg_thread = None
+                del _bg_tasks[task_id]
+                raise
     _prune_bg_tasks()
-    threading.Thread(
-        target=_bg_worker, args=(task,), daemon=True, name=f"stata-bg-{task_id}"
-    ).start()
     return task_id
 
 
@@ -1649,13 +1608,18 @@ def _bg_cancel(task_id: str) -> tuple[bool, str]:
     取消方**不再直接跨线程 SetBreak**，从而根除「晚到 break 打断下一条无辜
     命令」的历史缺陷。
     """
-    task = _bg_task(task_id)
-    if task is None:
-        return False, f"错误: 未找到任务 {task_id}"
-    if task.status in ("done", "failed", "cancelled"):
-        return True, f"任务 {task_id} 已结束（{task.status}），无需取消"
-    task.cancel_requested = True
-    task.cancel_event.set()
+    with _bg_lock:
+        task = _bg_tasks.get(task_id)
+        if task is None:
+            return False, f"错误: 未找到任务 {task_id}"
+        if task.status in ("done", "failed", "cancelled"):
+            return True, f"任务 {task_id} 已结束（{task.status}），无需取消"
+        task.cancel_event.set()
+        if task.status == "queued":
+            task.result = "(排队任务已取消，未执行任何命令。)"
+            task.finished_at = time.time()
+            task.status = "cancelled"
+            return True, f"已取消排队任务 {task_id}"
     return True, f"已请求取消任务 {task_id}"
 
 
@@ -1665,7 +1629,9 @@ def _bg_status_text(task: _BackgroundTask) -> str:
         f"任务: {task.task_id}",
         f"状态: {task.status}",
     ]
-    if task.status == "queued" or not task.blocks:
+    if task.status == "cancelled" and task.block_index < 0:
+        lines.append("进度: 未执行")
+    elif task.status == "queued" or not task.blocks:
         lines.append("进度: 待开始")
     else:
         lines.append(f"进度: {task.block_index + 1}/{len(task.blocks)} 块")
@@ -1746,19 +1712,8 @@ def stata_run(
     if err := _validate_path(save_output):
         return _result_or_error(err)
     out_path = _normalize_path(save_output)
-    # 记录调用前状态：_run_stata_command 对空命令/超长命令会**早退**（不截断文件），
-    # 此时 mtime 不变 —— 不登记陈旧文件，也不附「完整输出已保存」的误导说明。
-    before_ns = _mtime_ns(out_path) if os.path.isfile(out_path) else None
     result = _run_stata_command(command, page, timeout=safe_timeout, full_output_path=out_path)
-    written = _file_written_since(out_path, before_ns)
-    note = f"\n(完整输出已保存: {out_path} | 资源 URI: {_resource_uri(out_path)})"
-    if isinstance(result, ToolResult) and result.is_error and not written:
-        # 早退：文件未被本次调用触碰，不登记陈旧文件
-        return result
-    reg_err = _register_resource(out_path, "stata_run save_output")
-    if reg_err is not None:
-        note = f"\n(完整输出已保存: {out_path}，但登记为资源失败: {reg_err})"
-    return _apply_compact(_append_text(result, note), compact)
+    return _apply_compact(result, compact)
 
 
 # 匹配 do 文件里的 `ssc install <pkg> [, options]`，允许 qui/cap/noi 前缀组合。
@@ -2308,10 +2263,7 @@ def _read_registered_file(path: str) -> tuple[bytes | None, dict | None, str | N
         return (
             None,
             entry,
-            (
-                f"错误: 文件过大（{size} 字节，上限 {_MAX_RESOURCE_READ_BYTES}）。"
-                "请缩小文件，或仍经 resources/read 读取（流式）。"
-            ),
+            f"错误: 文件过大（{size} 字节，上限 {_MAX_RESOURCE_READ_BYTES}）。请缩小文件后重试。",
         )
     try:
         with open(abs_path, "rb") as f:
@@ -2354,6 +2306,7 @@ def _format_resource_info(entry: dict) -> str:
         "用 stata_list_resources 查看可用文件。"
     ),
     mime_type="application/octet-stream",
+    **_file_template_options,
 )
 def _stata_file_resource(path: str) -> bytes:
     """MCP resource 模板处理器：把登记过的文件以二进制返回。
@@ -2389,7 +2342,7 @@ def stata_read_file(
         encoding: 内容编码（默认 base64；仅 action="read" 生效）。
 
     Returns:
-        info：元数据文本；read：base64 内容（上限 16MB）。
+        info：元数据文本；read：base64 内容（原文件上限 80 KiB）。
     """
     if action not in ("info", "read"):
         return _make_error_result(f'错误: action 只能是 "info" 或 "read"（收到 {action!r}）')
@@ -2651,10 +2604,10 @@ def stata_task_status(task_id: str) -> str | ToolResult:
 
 @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True))
 def stata_task_cancel(task_id: str) -> str | ToolResult:
-    """请求取消一个运行中的后台任务。
+    """取消排队或运行中的后台任务。
 
-    取消请求置位后：任务正卡在单条命令里时立即 SetBreak 打断；处于块与块之间
-    时在执行下一条命令前终止。已结束的任务取消是空操作。
+    排队任务立即取消并释放名额。已开始执行的命令由看门狗请求 Stata 中断；
+    处于块与块之间时在执行下一条命令前终止。已结束的任务可重复取消。
 
     Args:
         task_id: 要取消的任务号。
@@ -2704,7 +2657,9 @@ def stata_task_list() -> str | ToolResult:
         return "(当前没有后台任务。用 stata_background 提交长任务。)"
     lines = [f"{'任务号':<14} {'状态':<10} {'进度':<18} 提交时间"]
     for t in tasks:
-        if t.status == "queued" or not t.blocks:
+        if t.status == "cancelled" and t.block_index < 0:
+            prog = "未执行"
+        elif t.status == "queued" or not t.blocks:
             prog = "待开始"
         else:
             prog = f"{t.block_index + 1}/{len(t.blocks)} 块"

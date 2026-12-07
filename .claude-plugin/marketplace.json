@@ -9,7 +9,7 @@
       "name": "stata-mcp",
       "source": "./plugin",
       "description": "Stata MCP server + 编程 skill：驱动真实 Stata 的 75 个工具。",
-      "version": "1.0.10"
+      "version": "1.0.11"
     }
   ]
 }

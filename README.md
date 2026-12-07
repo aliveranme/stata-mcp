@@ -98,7 +98,7 @@ cd mcp-stata-server
 uv venv
 source .venv/Scripts/activate      # Windows Git Bash
 # source .venv/bin/activate        # macOS / Linux
-uv pip install "fastmcp>=3.2.0"
+uv pip install "fastmcp>=3.4.0"
 
 # 3. 生成配置
 cd ..
@@ -108,7 +108,7 @@ cp .mcp.json.example .mcp.json     # 编辑其中的 <repo-path>
 
 ### 通过 npm 安装（无需 clone 仓库）
 
-若你已有 Node.js ≥ 18 与 `uv`（无 uv 时需 Python 3.10+ 且已装 `fastmcp>=3.2.0`），可直接使用已发布的
+若你已有 Node.js ≥ 18 与 `uv`（无 uv 时需 Python 3.10+ 且已装 `fastmcp>=3.4.0`），可直接使用已发布的
 npm 包 `@aliveranme/stata-mcp`：
 
 ```bash
@@ -238,9 +238,11 @@ eps/ps/emf 不支持）、`quality`（仅 jpg）、`mag`（仅 pdf/eps/ps）、`
 二进制，或 `stata_read_file` 取 base64 / 元信息；`stata_list_resources` 列出全部登记
 文件，`stata_register_file` 登记已有的磁盘文件。安全边界：**只读登记过的文件**。
 
-**长任务控制** — `stata_background` 把耗时长命令放到后台（立即返回任务号，单块超时
-上限 3600s，运行期间其他调用会等待共享的 `_stata_lock`）；`stata_task_status` 查进度、
-`stata_task_cancel` 显式取消、`stata_task_result` 取结果、`stata_task_list` 列全部。
+**长任务控制** — `stata_background` 立即返回任务号。后台任务按提交顺序逐个执行，
+排队和运行中的任务合计最多 10 个，单块超时上限为 3600 秒。其他需要执行 Stata 命令的
+调用会等待当前任务释放会话。用 `stata_task_status` 查进度，`stata_task_list` 列出任务，
+`stata_task_result` 取输出。用 `stata_task_cancel` 取消排队任务会立即释放名额；
+取消运行中的任务会请求中断，已取得的输出可在结果中查看。
 `stata_read_log` 读本服务器运行日志排查问题。
 </details>
 

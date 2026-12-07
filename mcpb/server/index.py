@@ -4,7 +4,7 @@
 在 ${__dirname} 下运行 server.py 的 main()。要求：
 - Python 3.10+（当前进程的解释器，由 manifest 的 mcp_config.command 指定；
   macOS 系统自带 /usr/bin/python3 是 3.9，不满足）
-- fastmcp>=3.2.0（缺失时给出安装指引后退出）
+- fastmcp>=3.4.0（缺失时给出安装指引后退出）
 - 真实 Stata（STATA_HOME 指向含 utilities/pystata 的目录，安装时配置）
 """
 import os
@@ -27,7 +27,7 @@ try:
 except ImportError:
     sys.stderr.write(
         "[stata-mcp] 未找到 fastmcp。请先安装：\n"
-        "  uv pip install 'fastmcp>=3.2.0'    # 或用 pip\n"
+        "  uv pip install 'fastmcp>=3.4.0'    # 或用 pip\n"
         "然后重新连接本扩展。\n"
     )
     sys.exit(1)

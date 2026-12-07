@@ -158,7 +158,7 @@ def test_stata_run_rejects_outside_path(roots, monkeypatch):
 def test_stata_run_allows_inside_path(roots, monkeypatch):
     calls = []
 
-    def fake_exec(cmd, timeout=60, full_output_path=None, cancel_event=None):
+    def fake_exec(cmd, timeout=60, full_output=None, cancel_event=None):
         calls.append(cmd)
         return (0, "ok")
 

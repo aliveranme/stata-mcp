@@ -84,6 +84,8 @@ def _detect_edition(home: str) -> str | None:
             os.path.join(home, "*.app", "Contents", "MacOS", f"libstata-{edition}.dylib"),
             os.path.join(home, f"libstata-{edition}.so"),
         ]
+        if sys.platform.startswith("linux") and edition == "be":
+            patterns.append(os.path.join(home, "libstata.so"))
         if any(glob.glob(p) for p in patterns):
             return edition
     return None

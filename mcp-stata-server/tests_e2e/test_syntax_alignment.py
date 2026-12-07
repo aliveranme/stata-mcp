@@ -99,16 +99,12 @@ def test_ttest_bare_form_is_refused_before_reaching_stata(auto_data):
 # --- 条件加载 ----------------------------------------------------------------
 
 
-def test_use_dataset_loads_only_requested_subset(auto_data, stata):
+def test_use_dataset_loads_only_requested_subset(auto_data, outdir):
     """`use [varlist] using file if ... in ...` 可只载入子集，省内存。"""
-    dta = "/Volumes/ccc/Applications/StataNow/auto.dta"
-    import os
-
-    if not os.path.isfile(dta):
-        pytest.skip("找不到随 Stata 分发的 auto.dta")
-
-    _ok(stata.stata_use_dataset(dta, varlist="make price foreign", condition="foreign == 1"))
-    desc = _ok(stata.stata_describe())
+    dta = str(outdir / "auto.dta")
+    _ok(auto_data.stata_save_dataset(dta))
+    _ok(auto_data.stata_use_dataset(dta, varlist="make price foreign", condition="foreign == 1"))
+    desc = _ok(auto_data.stata_describe())
     assert "22" in desc, desc  # foreign==1 共 22 条
     assert "mpg" not in desc, "未请求的变量不该被载入"
 

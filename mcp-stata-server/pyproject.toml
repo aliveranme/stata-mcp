@@ -1,14 +1,13 @@
 [project]
 name = "stata-mcp-server"
-version = "1.0.10"
+version = "1.0.11"
 description = "MCP server that drives Stata via the pystata DLL bridge"
 readme = { text = "Stata MCP Server — drives Stata via pystata. See https://github.com/aliveranme/stata-mcp for full README.", content-type = "text/markdown" }
 requires-python = ">=3.10"
 license = { text = "MIT" }
 dependencies = [
-    # server.py 从 fastmcp.tools.base 导入 ToolResult，该模块在 3.2.0 才出现。
-    # 实测 3.0.0 / 3.1.0 均 ModuleNotFoundError，import 阶段即崩，不能放宽下界。
-    "fastmcp>=3.2.0",
+    # ToolResult(is_error=True) requires FastMCP 3.4.0.
+    "fastmcp>=3.4.0",
 ]
 
 [project.optional-dependencies]

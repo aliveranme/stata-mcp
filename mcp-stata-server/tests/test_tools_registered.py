@@ -178,7 +178,8 @@ def test_write_tools_are_not_marked_read_only():
     wrong = [
         name
         for name in must_not_be_readonly
-        if getattr(getattr(tools[name], "annotations", None), "readOnlyHint", False)
+        if tools[name].annotations
+        and tools[name].annotations.model_dump(by_alias=True).get("readOnlyHint")
     ]
     assert not wrong, f"以下会产生副作用的工具被标为只读: {wrong}"
 

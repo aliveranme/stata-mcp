@@ -28,7 +28,7 @@ description: >
 - **会话持久**：Stata 在服务器启动时初始化一次，所有命令共享同一会话。
   数据加载后会一直保留在内存中，直到被 `clear` 或替换
 - **协议版本**：MCP initialize 协商支持 2024-11-05 ~ 2025-11-25（未知版本回退最新）；
-  `serverInfo.version` 反映项目版本（当前 1.0.10），不是 fastmcp 框架版本
+  `serverInfo.version` 反映项目版本（当前 1.0.11），不是 fastmcp 框架版本
 
 ---
 

@@ -3,6 +3,7 @@
 _bg_worker 同步调用（不依赖真实线程时序）；_execute_safe 用 patch 短路。
 """
 
+import threading
 from unittest.mock import patch
 
 from fastmcp.tools.base import ToolResult
@@ -72,7 +73,7 @@ def test_worker_cancel_between_blocks():
     task = _make_task("display 1\ndisplay 2")
 
     def fake_exec(cmd, timeout=60, full_output_path=None, cancel_event=None):
-        task.cancel_requested = True  # 模拟取消在第一条后到达
+        task.cancel_event.set()  # 模拟取消在第一条后到达
         return (0, "1")
 
     with patch("server._execute_safe", side_effect=fake_exec):
@@ -125,6 +126,7 @@ def test_worker_empty_command_done():
 
 
 def test_submit_bg_task_returns_id_and_registers(monkeypatch):
+    monkeypatch.setattr(server, "_bg_thread", None)
     started = {}
 
     def fake_start(self, *a, **k):
@@ -158,13 +160,41 @@ def test_cancel_finished_task():
 def test_cancel_running_task_sets_event_not_direct_break():
     """取消通过 cancel_event 交给看门狗（锁内二次确认），不再直接跨线程 SetBreak。"""
     task = _make_task("display 1")
-    task.cancel_requested = False
+    task.status = "running"
     with patch("server._set_break") as mock_break:
         found, msg = _bg_cancel(task.task_id)
     assert found
-    assert task.cancel_requested
     assert task.cancel_event.is_set()
     mock_break.assert_not_called()
+
+
+def test_cancel_queued_tasks_while_session_busy():
+    executed = []
+    finished = threading.Event()
+
+    def record(cmd, *args, **kwargs):
+        executed.append(cmd)
+        finished.set()
+        return 0, "42"
+
+    with patch("server._execute_safe", side_effect=record):
+        with server._stata_lock:
+            for i in range(server._MAX_BG_TASKS + 2):
+                task_id = _submit_bg_task(f"display {i}", 60)
+                _bg_cancel(task_id)
+                task = _server_task(task_id)
+                assert task.status == "cancelled"
+                assert task.finished_at is not None
+                assert "未执行" in _text(stata_task_result(task_id))
+            _submit_bg_task("display 41", 60)
+            follow_up = _submit_bg_task("display 42", 60)
+            assert _server_task(follow_up).status == "queued"
+            worker = server._bg_thread
+        assert finished.wait(2)
+        worker.join(2)
+        assert not worker.is_alive()
+    assert executed == ["display 41", "display 42"]
+    assert _text(stata_task_result(follow_up)) == "42"
 
 
 def test_worker_passes_cancel_event_to_execute_safe():
@@ -277,7 +307,7 @@ def test_worker_cancel_keeps_partial_output():
     task = _make_task("display 1\ndisplay 2")
 
     def fake_exec(cmd, timeout=60, full_output_path=None, cancel_event=None):
-        task.cancel_requested = True  # 第一条后到达取消
+        task.cancel_event.set()  # 第一条后到达取消
         return (0, "1")
 
     with patch("server._execute_safe", side_effect=fake_exec):

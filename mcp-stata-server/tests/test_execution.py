@@ -1,5 +1,6 @@
 """Tests for the core Stata execution engine (without a real Stata install)."""
 
+import threading
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -62,6 +63,22 @@ def test_execute_single_catches_dll_crash_as_rc_999(exec_mocks):
     rc, out = _execute_single("bad command")
     assert rc == 999
     assert "崩溃" in out or "crashed" in out.lower()
+
+
+def test_cancel_during_preparation_skips_dll_and_cleans_up(exec_mocks, tmp_path):
+    cancel = threading.Event()
+    temp_block = tmp_path / "pending.do"
+    temp_block.touch()
+    exec_mocks["encode"].side_effect = lambda _: cancel.set() or b"include pending.do"
+    with (
+        patch("server._materialize_block", return_value=("include pending.do", str(temp_block))),
+        patch("server._set_break") as send_break,
+    ):
+        rc, out = _execute_single("display 1", cancel_event=cancel)
+    assert rc != 0 and "取消" in out
+    exec_mocks["execute"].assert_not_called()
+    send_break.assert_not_called()
+    assert not temp_block.exists()
 
 
 def test_execute_single_triggers_watchdog_on_timeout(exec_mocks):
@@ -416,6 +433,78 @@ def test_execute_single_under_limit_has_no_notice(exec_mocks):
     exec_mocks["get_output"].side_effect = ["short output", None, None, None]
     _rc, out = _execute_single("display 1")
     assert "输出已截断" not in out
+
+
+def test_save_output_keeps_chunks_after_preview_fills(exec_mocks, tmp_path):
+    from server import stata_run
+
+    target = tmp_path / "output.txt"
+    head = "字" * MAX_OUTPUT_CHARS
+    exec_mocks["execute"].return_value = 0
+    exec_mocks["get_output"].side_effect = [head, "第二块", None, None, None]
+    exec_mocks["drain"].side_effect = ["", "末尾\n"]
+    with patch("server._ping_stata", return_value=True):
+        result = stata_run("list", save_output=str(target))
+    assert "完整输出已保存" in result
+    assert target.read_text(encoding="utf-8") == head + "第二块末尾\n"
+
+
+def test_exactly_full_preview_is_complete(exec_mocks):
+    exec_mocks["execute"].return_value = 0
+    text = "x" * MAX_OUTPUT_CHARS
+    exec_mocks["get_output"].side_effect = [text, None, None, None]
+    assert _execute_single("list") == (0, text)
+
+
+@pytest.mark.parametrize("background", [False, True])
+@pytest.mark.parametrize("large_error", [False, True])
+def test_large_output_keeps_terminal_error(background, large_error):
+    import server
+
+    cmd = "list\nconfirm variable missing\ndisplay 42"
+    error = ("e" * MAX_OUTPUT_CHARS + _TRUNCATION_NOTICE if large_error else "") + "\nmissing"
+    with patch("server._execute_safe", side_effect=[(0, "x" * MAX_OUTPUT_CHARS), (111, error)]):
+        if background:
+            task = server._BackgroundTask("large", cmd, 60)
+            server._bg_worker(task)
+            assert task.status == "failed"
+            text = task.result
+        else:
+            result = server.stata_run(cmd)
+            assert result.is_error
+            text = server._last_output
+            assert text in result.content[0].text
+    assert len(text) <= MAX_OUTPUT_CHARS
+    assert text.count(_TRUNCATION_NOTICE) == 1
+    assert "[返回码: 111]" in text and "confirm variable missing" in text
+    assert "\nmissing" in text and "已跳过后续 1 条命令" in text
+
+
+def test_multiblock_capture_opens_output_once(exec_mocks, tmp_path):
+    from server import stata_run
+
+    target = tmp_path / "capture.txt"
+    exec_mocks["execute"].return_value = 0
+    exec_mocks["get_output"].side_effect = ["1\n", None, None, None, "2\n", None, None, None]
+    with (
+        patch("server.open", wraps=open) as open_file,
+        patch("server._ping_stata", return_value=True),
+    ):
+        result = stata_run("display 1\ndisplay 2", save_output=str(target))
+    open_file.assert_called_once_with(target.as_posix(), "wb")
+    assert "完整输出已保存" in result
+    assert target.read_bytes() == b"1\n2\n"
+
+
+@pytest.mark.parametrize("error", [RuntimeError("collector failed"), SystemError("bridge failed")])
+def test_command_chain_stops_on_python_exception(error):
+    from server import stata_run
+
+    with patch("server._execute_safe", side_effect=error) as execute:
+        result = stata_run("display 1\ndisplay 2")
+    assert result.is_error
+    assert str(error) in result.content[0].text
+    assert execute.call_count == 1
 
 
 # --- 超时提示 ----------------------------------------------------------------
