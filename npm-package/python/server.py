@@ -462,6 +462,17 @@ def _check_path_chars(path: str) -> str | None:
     return None
 
 
+def _check_relative_path(path: str) -> str | None:
+    """拒绝越出起始工作目录的相对路径；目录内的折返仍有效。"""
+    if not os.path.isabs(path):
+        relative = os.path.normpath(path)
+        if relative == os.pardir or relative.startswith(os.pardir + os.sep):
+            return "错误: 相对路径不能超出当前工作目录"
+        if os.path.splitdrive(relative)[0]:
+            return "错误: 请使用包含盘符的绝对路径或普通相对路径"
+    return None
+
+
 def _validate_path(path: str) -> str | None:
     """校验路径安全性：拒绝空字节、双引号、分号、换行以及越界路径穿越。
 
@@ -471,24 +482,9 @@ def _validate_path(path: str) -> str | None:
 
     当 STATA_ALLOWED_ROOTS 环境变量配置时，所有路径必须落在允许根目录下。
     """
-    if err := _check_path_chars(path):
+    if err := _check_path_chars(path) or _check_relative_path(path):
         return err
-    normalized = os.path.normpath(os.path.abspath(path))
-    # 拒绝 UNC 路径（除非 STATA_ALLOW_UNC=1）
-    if normalized.startswith("\\\\") and not _STATA_ALLOW_UNC:
-        return "错误: 不允许 UNC 网络路径"
-    # 相对路径限制在当前工作目录内，防止 .. 越界（快速预检）
-    if not os.path.isabs(path):
-        try:
-            rel = os.path.relpath(normalized, os.getcwd())
-            if rel.startswith(".."):
-                return "错误: 相对路径不能超出当前工作目录"
-        except ValueError:
-            return "错误: 路径无效"
-    # ALLOWED_ROOTS 沙箱检查（基于 Python cwd 解析，权威校验在锁内补充）
-    if err := _check_abs_path_safety(normalized.replace("\\", "/")):
-        return err
-    return None
+    return _check_abs_path_safety(_normalize_path(path))
 
 
 def _drain_output(min_wait: float = 0.1, quiet_gap: float = 0.02) -> str:
@@ -1319,21 +1315,7 @@ def _get_stata_cwd_locked() -> str:
     违反 Stata DLL 的单线程约束。
     """
     try:
-        with stout.RedirectOutput(stout.StataDisplay(), stout.StataError(), stecho=False):
-            encoded = config.get_encode_str("display c(pwd)")
-            rc = config.stlib.StataSO_Execute(encoded, False)
-        if rc not in (0, STATA_RC_NO_OUTPUT):
-            return ""
-        parts = []
-        for _ in range(50):
-            out = config.get_output()
-            if out:
-                parts.append(out)
-            elif parts:
-                break
-            time.sleep(0.001)
-        lines = [ln.strip() for ln in "".join(parts).splitlines() if ln.strip()]
-        return lines[-1] if lines else ""
+        return sfi.SFIToolkit.getWorkingDir()
     except Exception:
         return ""
 
@@ -1365,6 +1347,14 @@ def _resolve_stata_path_locked(filepath: str) -> tuple[str, str | None]:
     if err := _check_abs_path_safety(abs_path):
         return "", err
     return abs_path, None
+
+
+def _resolve_input_path(filepath: str) -> tuple[str, str | None]:
+    """为需要 Python 预读或探测的输入固定路径，供后续 Stata 执行复用。"""
+    if err := _check_relative_path(filepath):
+        return "", err
+    with _stata_lock:
+        return _resolve_stata_path_locked(filepath)
 
 
 # =============================================================================
@@ -1915,7 +1905,7 @@ def stata_run_do_file(filepath: str, timeout: int = 300, compact: bool = False) 
     护栏。只执行你信任的 do 文件。
 
     Args:
-        filepath: .do 文件的绝对路径。
+        filepath: .do 文件路径，相对路径按 Stata 当前工作目录解析。
         timeout: 超时秒数（默认 300，范围 10–1800）。既是脚本主体的超时，也是
             每个拆出的包安装的超时。跑批量建模或大数据清洗时请显式调大。
         compact: 是否压缩输出（默认 False）。
@@ -1923,14 +1913,13 @@ def stata_run_do_file(filepath: str, timeout: int = 300, compact: bool = False) 
     Returns:
         （若有）包安装报告 + do 文件执行的全部输出。
     """
-    if err := _validate_path(filepath):
+    normalized, err = _resolve_input_path(filepath)
+    if err:
         return _result_or_error(err)
     safe_timeout = max(10, min(timeout, 1800))
-    normalized = _normalize_path(filepath)
 
     # 前置拆分：读文件（best-effort）→ 拆出 ssc install → 单独预装 → 跑清理后脚本。
-    # 读不到文件（如 Stata cwd 与 Python cwd 不一致的相对路径）时不做拆分，
-    # 退回原样执行 —— 由下方 require_file 的锁内权威解析报「文件不存在」或正常运行。
+    # 预读与 do 命令共用已解析的绝对路径，以免读取其他目录里的同名脚本。
     # UnicodeDecodeError 必须一并兜住：它继承自 ValueError 而非 OSError，
     # 而中文 Windows 的 Stata do 编辑器默认就不是 UTF-8（GBK/Big5 的 do 文件
     # 在本项目用户群体里很常见）。漏掉它会让 Python 栈异常穿透整个工具 ——
@@ -1940,7 +1929,7 @@ def stata_run_do_file(filepath: str, timeout: int = 300, compact: bool = False) 
             do_text = f.read()
     except (OSError, UnicodeDecodeError):
         return _apply_compact(
-            _run_stata_command(f'do "{normalized}"', require_file=filepath, timeout=safe_timeout),
+            _run_stata_command(f'do "{normalized}"', require_file=normalized, timeout=safe_timeout),
             compact,
         )
 
@@ -1988,7 +1977,7 @@ def stata_run_do_file(filepath: str, timeout: int = 300, compact: bool = False) 
     if not installs:
         # 无 ssc install：原样执行，走标准 require_file 权威路径，行为不变。
         return _apply_compact(
-            _run_stata_command(f'do "{normalized}"', require_file=filepath, timeout=safe_timeout),
+            _run_stata_command(f'do "{normalized}"', require_file=normalized, timeout=safe_timeout),
             compact,
         )
 
@@ -2756,6 +2745,7 @@ _API_DEPS = SimpleNamespace(
     split_using_paths=lambda *a, **k: _split_using_paths(*a, **k),
     # 数据 I/O 工具族（data_io.py）—— 全部晚绑定，patch("server.<name>") 仍截获
     validate_path=lambda v: _validate_path(v),
+    resolve_input_path=lambda v: _resolve_input_path(v),
     normalize_path=lambda v: _normalize_path(v),
     path_has_extension=lambda p: _path_has_extension(p),
     append_default_extension=lambda p, e: _append_default_extension(p, e),

@@ -120,6 +120,23 @@ def test_import_delimited_roundtrip_with_options(stata, outdir):
     assert "make" in desc and "price" in desc
 
 
+def test_relative_import_and_do_file_after_cd(stata, outdir):
+    # 超过默认 linesize，确保目录解析与 Stata 的输出折行无关。
+    outdir = outdir / ("survey_directory_" * 5)
+    outdir.mkdir()
+    (outdir / "survey.dat").write_text("respondents\n17\n", encoding="utf-8")
+    (outdir / "check.do").write_text('assert respondents == 17\ndisplay "survey-ok"\n')
+    with stata._stata_lock:
+        original_cwd = stata._get_stata_cwd_locked()
+    assert original_cwd
+    try:
+        _ok(stata.stata_set_cwd(str(outdir)))
+        _ok(stata.stata_import("survey", format="delimited", varnames="1"))
+        assert "survey-ok" in _ok(stata.stata_run_do_file("check.do"))
+    finally:
+        _ok(stata.stata_set_cwd(original_cwd))
+
+
 def test_import_drops_inapplicable_option_instead_of_failing(stata, outdir):
     """firstrow 只属 excel；对 csv 传了会 r(198)，须丢弃并说明。"""
     src = outdir / "opt.csv"

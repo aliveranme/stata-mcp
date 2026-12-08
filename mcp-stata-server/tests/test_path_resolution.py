@@ -111,3 +111,37 @@ class TestRunStataCommandSandboxBypass:
             result = _run_stata_command(f'use "{data_file}"', require_file=str(data_file))
         exec_safe.assert_called_once()
         assert getattr(result, "is_error", False) is False
+
+
+def test_do_file_preprocesses_script_in_stata_cwd(tmp_path, monkeypatch):
+    stata_dir = tmp_path / "stata"
+    stata_dir.mkdir()
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "analysis.do").write_text("ssc install unused\n", encoding="utf-8")
+    script = stata_dir / "analysis.do"
+    script.write_text("display 42\n", encoding="utf-8")
+    with (
+        patch("server._get_stata_cwd_locked", return_value=str(stata_dir)),
+        patch("server._prepare_ssc_installs", return_value=[]) as prepare,
+        patch("server._execute_safe", return_value=(0, "42")) as execute,
+    ):
+        assert server.stata_run_do_file("analysis.do") == "42"
+    prepare.assert_not_called()
+    assert execute.call_args.args[0] == f'do "{script.as_posix()}"'
+
+
+@pytest.mark.parametrize("extension", ["", ".dat"])
+def test_import_probes_candidates_in_stata_cwd(tmp_path, monkeypatch, extension):
+    stata_dir = tmp_path / "stata"
+    stata_dir.mkdir()
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "records.csv").write_text("id\n0\n", encoding="utf-8")
+    actual = stata_dir / f"records{extension}"
+    actual.write_text("id\n1\n", encoding="utf-8")
+    monkeypatch.setenv("STATA_ALLOWED_ROOTS", str(stata_dir))
+    with (
+        patch("server._get_stata_cwd_locked", return_value=str(stata_dir)),
+        patch("server._execute_safe", return_value=(0, "loaded")) as execute,
+    ):
+        assert server.stata_import("records", format="delimited") == "loaded"
+    assert f'using "{actual.as_posix()}"' in execute.call_args.args[0]

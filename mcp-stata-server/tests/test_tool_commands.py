@@ -856,7 +856,7 @@ def test_run_do_file_falls_back_on_non_utf8_file(tmp_path):
         stata_run_do_file(str(target))
 
     assert mock_run.call_args[0][0] == f'do "{_normalize_path(str(target))}"'
-    assert mock_run.call_args.kwargs["require_file"] == str(target)
+    assert mock_run.call_args.kwargs["require_file"] == target.as_posix()
 
 
 def test_run_do_file_clamps_timeout():
@@ -2215,7 +2215,7 @@ def test_import_explicit_format_resolves_default_extension(tmp_path):
         stata_import(filepath=str(base), format="delimited")
     cmd = mock_run.call_args[0][0]
     assert f'using "{_normalize_path(str(actual))}"' in cmd
-    assert mock_run.call_args.kwargs["require_file"] == str(actual)
+    assert mock_run.call_args.kwargs["require_file"] == actual.as_posix()
 
 
 def test_import_explicit_delimited_resolves_dat_extension(tmp_path):
@@ -2228,7 +2228,7 @@ def test_import_explicit_delimited_resolves_dat_extension(tmp_path):
         stata_import(filepath=str(base), format="delimited")
     cmd = mock_run.call_args[0][0]
     assert f'using "{_normalize_path(str(actual))}"' in cmd
-    assert mock_run.call_args.kwargs["require_file"] == str(actual)
+    assert mock_run.call_args.kwargs["require_file"] == actual.as_posix()
 
 
 def test_import_excel_options():

@@ -26,10 +26,6 @@ import os
 import re
 from typing import Any
 
-# 模块级纯路径助手只被 _resolve_import_path 用（stata_helpers 是纯辅助层，
-# 不触碰服务器状态；工具内部的同类调用统一走 deps，保持晚绑定可 patch）。
-from stata_helpers import _normalize_path, _path_has_extension  # noqa: E402
-
 # 扩展名 → 官方 import 子命令（依据 [D] import 的方法表）。
 # .dta 不在此列 —— 它走 `use`，不属于 import 命令族。
 _IMPORT_FORMAT_BY_EXT = {
@@ -78,18 +74,15 @@ _IMPORT_FILTER_FORMATS = frozenset({"sas", "spss"})
 _IMPORT_SELECT_FORMATS = frozenset({"sas", "spss", "parquet"})
 
 
-def _resolve_import_path(filepath: str, fmt: str) -> str:
-    """解析显式 import 格式的无扩展名路径，并返回实际候选文件路径。"""
-    normalized = _normalize_path(filepath)
-    if _path_has_extension(normalized):
-        return normalized
-    candidates = [normalized]
-    candidates.extend(f"{normalized}{ext}" for ext in _IMPORT_DEFAULT_EXTENSIONS.get(fmt, ()))
+def _resolve_import_path(absolute_path: str, fmt: str) -> str:
+    """在已解析的输入目录内为无扩展名路径选择实际文件。"""
+    candidates = [absolute_path]
+    candidates.extend(f"{absolute_path}{ext}" for ext in _IMPORT_DEFAULT_EXTENSIONS[fmt])
     # 先保留一个真正存在的无扩展名文件；否则按官方默认扩展名优先级选取。
     for candidate in candidates:
         if os.path.isfile(candidate):
             return candidate
-    return candidates[1] if len(candidates) > 1 else normalized
+    return candidates[1]
 
 
 def register(mcp: Any, deps: Any) -> dict[str, Any]:
@@ -273,7 +266,7 @@ def register(mcp: Any, deps: Any) -> dict[str, Any]:
         ``[namelist] [if] [in]`` 支持 sas / spss。
 
         Args:
-            filepath: 数据文件路径。
+            filepath: 数据文件路径，相对路径按 Stata 当前工作目录解析。
             format: 留空/``"auto"`` 时按扩展名推断；也可显式指定
                 excel / delimited / sas / spss / dbase / parquet。
             clear: 导入前清空内存中的数据（默认 True）。
@@ -294,7 +287,8 @@ def register(mcp: Any, deps: Any) -> dict[str, Any]:
         Returns:
             导入确认信息（含变量与观测数概览）。
         """
-        if err := deps.validate_path(filepath):
+        import_path, err = deps.resolve_input_path(filepath)
+        if err:
             return deps.result_or_error(err)
         if err := deps.validate_varlist(varlist, "varlist"):
             return deps.result_or_error(err)
@@ -351,15 +345,8 @@ def register(mcp: Any, deps: Any) -> dict[str, Any]:
         else:
             fmt = format
 
-        import_path = deps.normalize_path(filepath)
-        require_path = filepath
         if format not in ("", "auto") and not deps.path_has_extension(import_path):
-            import_path = _resolve_import_path(filepath, fmt)
-            if import_path != deps.normalize_path(filepath):
-                # 相对路径仍交给 _resolve_stata_path_locked 按 Stata cwd 解析；
-                # 只把我们选中的隐式扩展名附在原始参数上，避免改变 cwd 语义。
-                suffix = os.path.splitext(import_path)[1]
-                require_path = deps.append_default_extension(filepath, suffix)
+            import_path = _resolve_import_path(import_path, fmt)
         opts, dropped = [], []
 
         def _take(value, allowed, label, rendered):
@@ -415,7 +402,7 @@ def register(mcp: Any, deps: Any) -> dict[str, Any]:
             cmd += f", {' '.join(opts)}"
 
         safe_timeout = max(10, min(timeout, 1800))
-        result = deps.run_stata_command(cmd, timeout=safe_timeout, require_file=require_path)
+        result = deps.run_stata_command(cmd, timeout=safe_timeout, require_file=import_path)
         if isinstance(result, deps.ToolResult):
             return result
         if dropped:

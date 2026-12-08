@@ -91,6 +91,7 @@ if "sfi" not in sys.modules:
         return path
 
     _mock_sfi.SFIToolkit.getTempFile = _fake_get_temp_file
+    _mock_sfi.SFIToolkit.getWorkingDir.side_effect = os.getcwd
     sys.modules["sfi"] = _mock_sfi
 
 

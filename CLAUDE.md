@@ -173,22 +173,22 @@ stata-mcp/
 
 ### 文件存在性检查
 
-`stata_use_dataset` 与 `stata_run_do_file` 在命令执行前对文件做预存在性检查：
+`stata_use_dataset`、`stata_import` 与 `stata_run_do_file` 在命令执行前检查文件是否存在：
 - 绝对路径直接检查。
-- 相对路径优先使用 **Stata 当前工作目录** 解析（与后续 Stata 执行路径一致），在 `_stata_lock` 保护内完成。
+- 相对路径在 `_stata_lock` 保护内通过 `sfi.SFIToolkit.getWorkingDir()` 读取 Stata 当前工作目录并解析。显式指定导入格式并省略扩展名时，`stata_import` 在该目录下查找候选文件。
 - 若无法获取 Stata cwd，回退到 Python 进程当前目录。
 
 ### do 文件执行前拆出 `ssc install`
 
 do 文件常在开头写 `ssc install foo`，内联执行会让整段脚本卡在网络请求上（见「SSC 网络」条目）。`stata_run_do_file` 执行前先处理：
 
-1. **best-effort 读文件**（Python 侧，按 `_normalize_path` 的绝对路径）。读不到（如 Stata cwd 与 Python cwd 不一致的相对路径）→ 不拆分，退回 `do "path"` 原样执行，由 `require_file` 锁内权威路径兜底。
+1. Python 按已解析的绝对路径预读脚本。读取或 UTF-8 解码失败时，交由 Stata 直接执行同一路径，执行前通过 `require_file` 检查文件是否存在。
 2. `_extract_ssc_installs` 扫描**行首** `ssc install <pkg>[, replace]`（含 `qui`/`cap`/`noi` 前缀组合），按包名去重；安装行**改成注释保留行号**。`{ }` 块内（函数维护花括号深度，深度 >0 时不匹配 —— 块内安装是**有条件**执行的，`if _rc != 0 { ssc install foo }` 提到脚本之前就变成了无条件安装）、`ssc describe`/`uninstall`、缩写 `inst` 都不匹配 —— 未命中就随原文内联，安全兜底。
 3. `_prepare_ssc_installs` 逐个处理：无 `replace` 时先 `which pkg` 探测，**已装则跳过不重复联网**；缺失才 `ssc install`（带 timeout，超时可被看门狗干净中断）。
 4. 清理后的脚本写 **Stata 临时 do 文件**执行（`finally` 中 `_cleanup_temp_block` 即用即删），返回信息前置「预装/跳过报告」。
 5. **文件中无 `ssc install` → 完全走原路径，行为逐字不变**（不写临时文件、不加报告头）。
 
-拆分只处理 `ssc install`（`net install` 的第三方 URL 未纳入，避免 URL 注入复杂度）。因预装要经 `_run_stata_command` 自行抢锁，拆分/读取都在锁外做 —— do 文件按约定传绝对路径，Python-cwd 与 Stata-cwd 解析一致；即便相对路径读错文件，最坏是预装了错误的包（无害）或漏拆（退回内联），do 主体执行仍走各自的权威路径。
+路径确定后，Python 在锁外预读和拆分脚本，预装步骤通过 `_run_stata_command` 自行取锁。如果需要清理安装行，临时脚本使用同一次预读得到的正文。
 
 ### 路径安全校验（两层）
 
